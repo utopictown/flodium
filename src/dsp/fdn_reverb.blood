@@ -1,0 +1,118 @@
+/// 8-Channel Orthogonal Hadamard FDN (Feedback Delay Network) Stereo Reverb.
+///
+/// Uses 8 mutually-prime delay lengths in a single power-of-two contiguous ring per line,
+/// a fast 3-stage Walsh-Hadamard butterfly (exact orthogonal mixing, 24 adds/subs, 1 scale),
+/// per-line 1-pole HF damping, and decorrelated stereo output taps. Zero allocations in `tick`.
+namespace flodium.dsp
+
+pub const FDN_LINES: u64 = 8u64
+pub const FDN_LINE_CAP: u64 = 8192u64
+pub const FDN_LINE_MASK: u64 = 8191u64
+
+pub struct HadamardFdnReverb {
+    pub buf: Vec<f64>
+    pub delays: [u64; 8]
+    pub write_pos: u64
+    pub damp_state: [f64; 8]
+    pub feedback: f64
+    pub damp: f64
+    pub wet: f64
+    pub input_hp: StereoZdfBand
+}
+
+pub fn HadamardFdnReverb.new(sr: f64) -> HadamardFdnReverb {
+    let scale = sr / 48000.0
+    let base: [u64; 8] = [1487u64, 1699u64, 1933u64, 2207u64, 2503u64, 2837u64, 3203u64, 3613u64]
+    let delays: [u64; 8] = [1487u64, 1699u64, 1933u64, 2207u64, 2503u64, 2837u64, 3203u64, 3613u64]
+    for i in 0u64..FDN_LINES {
+        let d = (base[i].to_f64() * scale).to_u64()
+        let dc = if d < 64u64 { 64u64 } else if d >= FDN_LINE_CAP - 4u64 { FDN_LINE_CAP - 4u64 } else { d }
+        delays[i] = dc
+    }
+    let hp = StereoZdfBand.bypass()
+    hp.set_params(.HighPass, 110.0, 0.707, 0.0, sr)
+    HadamardFdnReverb {
+        buf: Vec.filled<f64>(FDN_LINES * FDN_LINE_CAP, 0.0)
+        delays
+        write_pos: 0u64
+        damp_state: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        feedback: 0.84
+        damp: 0.32
+        wet: 0.28
+        input_hp: hp
+    }
+}
+
+@inline(always)
+priv fn HadamardFdnReverb.read_damped(mut s: HadamardFdnReverb, line: u64, wp: u64, one_m_d: f64, d: f64) -> f64 {
+    let rp = (wp + FDN_LINE_CAP - s.delays[line]) & FDN_LINE_MASK
+    let sample = s.buf[line * FDN_LINE_CAP + rp]
+    let y = one_m_d * sample + d * s.damp_state[line] + DENORMAL_FLOOR
+    s.damp_state[line] = y
+    y
+}
+
+/// Processes one stereo `simd<f64, 2>` frame through the 8-line orthogonal Hadamard FDN.
+@inline(always)
+pub fn HadamardFdnReverb.tick(mut s: HadamardFdnReverb, inp: simd<f64, 2>) -> simd<f64, 2> {
+    let hp = s.input_hp.tick(inp)
+    let in_l = std.simd.f64x2.lane(hp, 0u64) * 0.35
+    let in_r = std.simd.f64x2.lane(hp, 1u64) * 0.35
+
+    let wp = s.write_pos
+    let one_m_d = 1.0 - s.damp
+    let d = s.damp
+
+    let x0 = s.read_damped(0u64, wp, one_m_d, d)
+    let x1 = s.read_damped(1u64, wp, one_m_d, d)
+    let x2 = s.read_damped(2u64, wp, one_m_d, d)
+    let x3 = s.read_damped(3u64, wp, one_m_d, d)
+    let x4 = s.read_damped(4u64, wp, one_m_d, d)
+    let x5 = s.read_damped(5u64, wp, one_m_d, d)
+    let x6 = s.read_damped(6u64, wp, one_m_d, d)
+    let x7 = s.read_damped(7u64, wp, one_m_d, d)
+
+    let a0 = x0 + x1
+    let a1 = x0 - x1
+    let a2 = x2 + x3
+    let a3 = x2 - x3
+    let a4 = x4 + x5
+    let a5 = x4 - x5
+    let a6 = x6 + x7
+    let a7 = x6 - x7
+
+    let b0 = a0 + a2
+    let b1 = a1 + a3
+    let b2 = a0 - a2
+    let b3 = a1 - a3
+    let b4 = a4 + a6
+    let b5 = a5 + a7
+    let b6 = a4 - a6
+    let b7 = a5 - a7
+
+    let g = INV_SQRT8 * s.feedback
+    let w0 = (b0 + b4) * g + in_l
+    let w1 = (b1 + b5) * g + in_r
+    let w2 = (b2 + b6) * g + in_l
+    let w3 = (b3 + b7) * g + in_r
+    let w4 = (b0 - b4) * g - in_l
+    let w5 = (b1 - b5) * g - in_r
+    let w6 = (b2 - b6) * g + in_l
+    let w7 = (b3 - b7) * g + in_r
+
+    let slot = wp & FDN_LINE_MASK
+    s.buf[0u64 * FDN_LINE_CAP + slot] = w0
+    s.buf[1u64 * FDN_LINE_CAP + slot] = w1
+    s.buf[2u64 * FDN_LINE_CAP + slot] = w2
+    s.buf[3u64 * FDN_LINE_CAP + slot] = w3
+    s.buf[4u64 * FDN_LINE_CAP + slot] = w4
+    s.buf[5u64 * FDN_LINE_CAP + slot] = w5
+    s.buf[6u64 * FDN_LINE_CAP + slot] = w6
+    s.buf[7u64 * FDN_LINE_CAP + slot] = w7
+
+    s.write_pos = (wp + 1u64) & FDN_LINE_MASK
+
+    let out_l = (x0 + x2 - x4 + x6) * 0.35 * s.wet
+    let out_r = (x1 - x3 + x5 + x7) * 0.35 * s.wet
+    std.simd.f64x2.from_array([out_l, out_r])
+}

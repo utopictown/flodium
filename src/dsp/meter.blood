@@ -1,0 +1,85 @@
+/// ITU-R BS.1770-4 K-Weighted Momentary Loudness (400 ms LUFS) & True-Peak Master Meter.
+/// Uses `simd<f64, 2>` ZDF filters for exact K-weighting across stereo L/R simultaneously.
+namespace flodium.dsp
+
+/// 150 blocks of 128 samples @ 48 kHz = 19,200 samples = 400.0 ms momentary window.
+pub const LUFS_RING_BLOCKS: u64 = 150u64
+
+pub struct LufsMeter {
+    pub shelf: StereoZdfBand
+    pub hpf: StereoZdfBand
+    pub block_energy: Vec<f64>
+    pub ring_pos: u64
+    pub ring_sum: f64
+    pub block_accum: f64
+    pub block_count: u64
+    pub momentary_lufs: f64
+    pub peak_l: f64
+    pub peak_r: f64
+}
+
+pub fn LufsMeter.new(sr: f64) -> LufsMeter {
+    let shelf = StereoZdfBand.bypass()
+    shelf.set_params(.HighShelf, 1681.974_450_955_533, 0.707_175_236_955_419_6, 4.0, sr)
+    let hpf = StereoZdfBand.bypass()
+    hpf.set_params(.HighPass, 38.135_470_876_024_44, 0.500_327_037_323_877_3, 0.0, sr)
+    LufsMeter {
+        shelf
+        hpf
+        block_energy: Vec.filled<f64>(LUFS_RING_BLOCKS, 0.0)
+        ring_pos: 0u64
+        ring_sum: 0.0
+        block_accum: 0.0
+        block_count: 0u64
+        momentary_lufs: -70.0
+        peak_l: 0.0
+        peak_r: 0.0
+    }
+}
+
+@inline(always)
+pub fn LufsMeter.tick(mut s: LufsMeter, x: simd<f64, 2>) {
+    let ax = std.simd.f64x2.abs(x)
+    let pl = std.simd.f64x2.lane(ax, 0u64)
+    let pr = std.simd.f64x2.lane(ax, 1u64)
+    if pl > s.peak_l { s.peak_l = pl }
+    if pr > s.peak_r { s.peak_r = pr }
+
+    let k1 = s.shelf.tick(x)
+    let k2 = s.hpf.tick(k1)
+    let sq = std.simd.f64x2.mul(k2, k2)
+    s.block_accum += std.simd.f64x2.reduce_add(sq)
+    s.block_count += 1u64
+}
+
+/// Finalizes a 128-sample block and updates momentary LUFS (-0.691 + 10 * log10(mean_sq)).
+@inline
+pub fn LufsMeter.commit_block(mut s: LufsMeter) {
+    if s.block_count == 0u64 {
+        return
+    }
+    let mean_sq = s.block_accum / s.block_count.to_f64()
+    s.block_accum = 0.0
+    s.block_count = 0u64
+
+    let old = s.block_energy[s.ring_pos]
+    s.block_energy[s.ring_pos] = mean_sq
+    s.ring_sum = std.f64.max(0.0, s.ring_sum - old + mean_sq)
+    s.ring_pos += 1u64
+    if s.ring_pos >= LUFS_RING_BLOCKS {
+        s.ring_pos = 0u64
+    }
+
+    let avg = s.ring_sum / LUFS_RING_BLOCKS.to_f64()
+    if avg > 1.0e-12 {
+        s.momentary_lufs = -0.691 + 10.0 * std.f64.log10(avg)
+    } else {
+        s.momentary_lufs = -70.0
+    }
+}
+
+@inline
+pub fn LufsMeter.reset_block_peaks(mut s: LufsMeter) {
+    s.peak_l = 0.0
+    s.peak_r = 0.0
+}

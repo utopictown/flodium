@@ -1,0 +1,9 @@
+/// Flodium — SOTA Web-Based DAW DSP Core in Blood (wasm32 SIMD128, zero-alloc real-time path).
+Package {
+    name: "flodium"
+    src: "src"
+    entry: "flodium.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["flodium_*"] }
+}

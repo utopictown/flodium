@@ -1,0 +1,110 @@
+/// Flodium WASM32 cdylib C-ABI exports (`flodium_*`).
+/// Uses `std.hot.box_new` / `std.hot.try_box_take` + `defer { std.hot.box_put }` for zero-unsafe,
+/// zero-allocation persistent engine handles across AudioWorklet render quanta.
+namespace flodium
+
+@export("flodium_engine_create")
+pub fn flodium_engine_create(sample_rate: f64) -> u64 {
+    std.hot.box_new<dsp.DawEngine>(dsp.DawEngine.new(sample_rate))
+}
+
+@export("flodium_engine_destroy")
+pub fn flodium_engine_destroy(handle: u64) -> u32 {
+    if std.hot.try_box_drop<dsp.DawEngine>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_set_playing")
+pub fn flodium_engine_set_playing(handle: u64, playing: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.playing = playing != 0u32
+    1u32
+}
+
+@export("flodium_engine_set_active_tracks")
+pub fn flodium_engine_set_active_tracks(handle: u64, count: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_active_tracks(count.to_u64())
+    1u32
+}
+
+@export("flodium_engine_set_master_gain")
+pub fn flodium_engine_set_master_gain(handle: u64, gain: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_master_gain(gain.to_f64())
+    1u32
+}
+
+@export("flodium_engine_set_flags")
+pub fn flodium_engine_set_flags(handle: u64, flags: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.flags = flags
+    1u32
+}
+
+@export("flodium_engine_set_track_gain")
+pub fn flodium_engine_set_track_gain(handle: u64, track: u32, gain: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_gain(track.to_u64(), gain.to_f64())
+    1u32
+}
+
+@export("flodium_engine_set_track_pan")
+pub fn flodium_engine_set_track_pan(handle: u64, track: u32, pan: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_pan(track.to_u64(), pan.to_f64())
+    1u32
+}
+
+pub fn handle_process(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    let nl = out_l.len()
+    let nr = out_r.len()
+    eng.process_block(mut out_l[0u64..nl], mut out_r[0u64..nr])
+}
+
+pub fn handle_read_telemetry(handle: u64, mut out_f32: [f32]) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    let n = out_f32.len()
+    eng.write_telemetry(mut out_f32[0u64..n])
+}
+
+/// Hot real-time audio callback: renders 128 stereo f32 frames directly into WASM memory slices.
+@export("flodium_engine_process")
+pub fn flodium_engine_process(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> u32 {
+    handle_process(handle, mut out_l, mut out_r)
+}
+
+/// Copies telemetry floats (master peak/TP/LUFS/GR + 64x track peaks/GR) into caller slice.
+@export("flodium_engine_read_telemetry")
+pub fn flodium_engine_read_telemetry(handle: u64, mut out_f32: [f32]) -> u32 {
+    handle_read_telemetry(handle, mut out_f32)
+}
+
+/// Keep-alive entry anchor for `--emit cdylib --target wasm32-unknown-unknown`.
+@export("flodium_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x464C_4F44u32 {
+        let h = flodium_engine_create(48000.0)
+        let _ = flodium_engine_set_playing(h, 1u32)
+        let _ = flodium_engine_set_active_tracks(h, 64u32)
+        let _ = flodium_engine_set_master_gain(h, 0.72f32)
+        let _ = flodium_engine_set_flags(h, dsp.FLAG_ALL)
+        let _ = flodium_engine_set_track_gain(h, 0u32, 0.085f32)
+        let _ = flodium_engine_set_track_pan(h, 0u32, 0.0f32)
+        let l: [f32; 128] = [0.0f32; 128]
+        let r: [f32; 128] = [0.0f32; 128]
+        let _ = flodium_engine_process(h, mut l, mut r)
+        let tel: [f32; 208] = [0.0f32; 208]
+        let _ = flodium_engine_read_telemetry(h, mut tel)
+        let _ = flodium_engine_destroy(h)
+    }
+    0x464C_4F44u32
+}

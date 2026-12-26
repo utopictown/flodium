@@ -1,0 +1,199 @@
+/// SOTA Real-Time Dynamics:
+/// - Stereo linked feed-forward soft-knee compressor (branchless IEEE-754 log2/exp2 gain computer)
+/// - Master 64-sample lookahead true-peak brickwall limiter (2x Hermite inter-sample peak detection)
+namespace flodium.dsp
+
+/// Stereo linked feed-forward soft-knee compressor.
+pub struct StereoCompressor {
+    pub thresh_db: f64
+    pub inv_slope: f64
+    pub knee_db: f64
+    pub half_knee: f64
+    pub inv_two_knee: f64
+    pub knee_low_lin: f64
+    pub makeup_lin: f64
+    pub attack_c: f64
+    pub release_c: f64
+    pub env_lin: f64
+    pub cur_gain: f64
+    pub gain_reduction_db: f64
+}
+
+pub fn StereoCompressor.new(
+    sr: f64,
+    thresh_db: f64,
+    ratio: f64,
+    knee_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    makeup_db: f64,
+) -> StereoCompressor {
+    let r = std.f64.max(1.0, ratio)
+    let k = std.f64.max(0.0, knee_db)
+    let hk = k * 0.5
+    let makeup = db_to_lin(makeup_db)
+    StereoCompressor {
+        thresh_db
+        inv_slope: 1.0 - (1.0 / r)
+        knee_db: k
+        half_knee: hk
+        inv_two_knee: if k > 0.001 { 1.0 / (2.0 * k) } else { 0.0 }
+        knee_low_lin: db_to_lin(thresh_db - hk)
+        makeup_lin: makeup
+        attack_c: one_pole_coeff(attack_ms, sr)
+        release_c: one_pole_coeff(release_ms, sr)
+        env_lin: 0.0
+        cur_gain: makeup
+        gain_reduction_db: 0.0
+    }
+}
+
+/// Processes a stereo block in-place:
+/// - Full sample-rate stereo-linked peak envelope follower
+/// - 12 kHz (4-sample) soft-knee dB gain computer with linear-domain threshold bypass
+/// - Sample-accurate linear gain interpolation across each 4-sample sub-block (zero zipper noise)
+@inline
+pub fn StereoCompressor.process_block(mut s: StereoCompressor, mut buf: [simd<f64, 2>]) {
+    let n = buf.len()
+    let thresh_db = s.thresh_db
+    let inv_slope = s.inv_slope
+    let half_knee = s.half_knee
+    let inv_two_knee = s.inv_two_knee
+    let knee_low_lin = s.knee_low_lin
+    let makeup_lin = s.makeup_lin
+    let att = s.attack_c
+    let rel = s.release_c
+    let env = s.env_lin
+    let cur_g = s.cur_gain
+    let last_gr = 0.0
+
+    let i: u64 = 0u64
+    while i < n {
+        let end = if i + 4u64 <= n { i + 4u64 } else { n }
+        let span = (end - i).to_f64()
+
+        // Full sample-rate stereo peak envelope across the sub-block
+        let j = i
+        while j < end {
+            let ax = std.simd.f64x2.abs(buf[j])
+            let det = std.simd.f64x2.reduce_max(ax) + DENORMAL_FLOOR
+            let c = if det > env { att } else { rel }
+            env = env + c * (det - env)
+            j += 1u64
+        }
+
+        // Compute target gain (fast-path bypass when below knee threshold)
+        let gr_db = 0.0
+        let target_g = makeup_lin
+        if env > knee_low_lin {
+            let env_db = fast_lin_to_db(env)
+            let over = env_db - thresh_db
+            gr_db = if over >= half_knee || inv_two_knee == 0.0 {
+                over * inv_slope
+            } else {
+                let kv = over + half_knee
+                inv_slope * kv * kv * inv_two_knee
+            }
+            target_g = fast_db_to_lin(-gr_db) * makeup_lin
+        }
+        last_gr = gr_db
+
+        // Sample-accurate linear gain ramp across the sub-block
+        let dg = (target_g - cur_g) / span
+        let k = i
+        while k < end {
+            cur_g += dg
+            buf[k] = std.simd.f64x2.mul(buf[k], std.simd.f64x2.splat(cur_g))
+            k += 1u64
+        }
+        cur_g = target_g
+        i = end
+    }
+
+    s.env_lin = env
+    s.cur_gain = cur_g
+    s.gain_reduction_db = last_gr
+}
+
+/// 64-sample lookahead stereo True-Peak brickwall limiter (~1.33 ms latency @ 48 kHz).
+pub const LIMITER_LOOKAHEAD: u64 = 64u64
+pub const LIMITER_MASK: u64 = 63u64
+
+pub struct LookaheadLimiter {
+    pub ceiling_lin: f64
+    pub attack_c: f64
+    pub release_c: f64
+    pub gain: f64
+    pub write_pos: u64
+    pub delay_l: Vec<f64>
+    pub delay_r: Vec<f64>
+    pub hist_l: [f64; 4]
+    pub hist_r: [f64; 4]
+    pub last_true_peak: f64
+    pub last_gr_db: f64
+}
+
+pub fn LookaheadLimiter.new(sr: f64, ceiling_db: f64, release_ms: f64) -> LookaheadLimiter {
+    LookaheadLimiter {
+        ceiling_lin: db_to_lin(ceiling_db)
+        attack_c: one_pole_coeff(0.5, sr)
+        release_c: one_pole_coeff(release_ms, sr)
+        gain: 1.0
+        write_pos: 0u64
+        delay_l: Vec.filled<f64>(LIMITER_LOOKAHEAD, 0.0)
+        delay_r: Vec.filled<f64>(LIMITER_LOOKAHEAD, 0.0)
+        hist_l: [0.0, 0.0, 0.0, 0.0]
+        hist_r: [0.0, 0.0, 0.0, 0.0]
+        last_true_peak: 0.0
+        last_gr_db: 0.0
+    }
+}
+
+@inline(always)
+priv fn hermite_mid(h0: f64, h1: f64, h2: f64, h3: f64) -> f64 {
+    (-h0 + 9.0 * (h1 + h2) - h3) * 0.0625
+}
+
+@inline(always)
+pub fn LookaheadLimiter.tick(mut s: LookaheadLimiter, x: simd<f64, 2>) -> simd<f64, 2> {
+    let xl = std.simd.f64x2.lane(x, 0u64)
+    let xr = std.simd.f64x2.lane(x, 1u64)
+
+    let ml = hermite_mid(s.hist_l[0], s.hist_l[1], s.hist_l[2], xl)
+    let mr = hermite_mid(s.hist_r[0], s.hist_r[1], s.hist_r[2], xr)
+    s.hist_l[0] = s.hist_l[1]
+    s.hist_l[1] = s.hist_l[2]
+    s.hist_l[2] = xl
+    s.hist_r[0] = s.hist_r[1]
+    s.hist_r[1] = s.hist_r[2]
+    s.hist_r[2] = xr
+
+    let peak_l = std.f64.max(std.f64.abs(xl), std.f64.abs(ml))
+    let peak_r = std.f64.max(std.f64.abs(xr), std.f64.abs(mr))
+    let tp = std.f64.max(peak_l, peak_r)
+
+    let target_gain = if tp > s.ceiling_lin {
+        s.ceiling_lin / tp
+    } else {
+        1.0
+    }
+
+    let c = if target_gain < s.gain { s.attack_c } else { s.release_c }
+    s.gain = s.gain + c * (target_gain - s.gain)
+
+    let idx = s.write_pos & LIMITER_MASK
+    let dl = s.delay_l[idx]
+    let dr = s.delay_r[idx]
+    s.delay_l[idx] = xl
+    s.delay_r[idx] = xr
+    s.write_pos = (s.write_pos + 1u64) & LIMITER_MASK
+
+    let out_l = std.f64.clamp(dl * s.gain, -s.ceiling_lin, s.ceiling_lin)
+    let out_r = std.f64.clamp(dr * s.gain, -s.ceiling_lin, s.ceiling_lin)
+    let out_tp = std.f64.max(std.f64.abs(out_l), std.f64.abs(out_r))
+    if out_tp > s.last_true_peak {
+        s.last_true_peak = out_tp
+    }
+    s.last_gr_db = if s.gain < 0.9999 { -fast_lin_to_db(s.gain) } else { 0.0 }
+    std.simd.f64x2.from_array([out_l, out_r])
+}

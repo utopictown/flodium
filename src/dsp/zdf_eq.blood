@@ -1,0 +1,207 @@
+/// 64-bit SIMD128 (`simd<f64, 2>`) TPT-ZDF (Topology-Preserving Transform / Zero-Delay Feedback)
+/// Cytomic State Variable Filter & 4-Band Studio Parametric EQ.
+///
+/// Both Left and Right channels are processed simultaneously in a single 128-bit WASM SIMD register.
+/// Unconditionally stable under real-time cutoff/Q modulation with zero coefficient quantization noise.
+namespace flodium.dsp
+
+/// Filter response mode for a single stereo ZDF SVF band.
+@derive(Copy, Eq)
+pub enum SvfMode {
+    Bypass,
+    HighPass,
+    LowShelf,
+    Bell,
+    HighShelf,
+    LowPass,
+}
+
+/// Single stereo 64-bit ZDF SVF section (L/R packed in `simd<f64, 2>`).
+pub struct StereoZdfBand {
+    pub a1: simd<f64, 2>
+    pub a2: simd<f64, 2>
+    pub a3: simd<f64, 2>
+    pub m0: simd<f64, 2>
+    pub m1: simd<f64, 2>
+    pub m2: simd<f64, 2>
+    pub ic1eq: simd<f64, 2>
+    pub ic2eq: simd<f64, 2>
+    pub active: bool
+}
+
+pub fn StereoZdfBand.bypass() -> StereoZdfBand {
+    let z = std.simd.f64x2.splat(0.0)
+    let one = std.simd.f64x2.splat(1.0)
+    StereoZdfBand {
+        a1: z
+        a2: z
+        a3: z
+        m0: one
+        m1: z
+        m2: z
+        ic1eq: z
+        ic2eq: z
+        active: false
+    }
+}
+
+/// Recomputes exact Cytomic SVF coefficients for the given mode, frequency, Q, and gain (dB).
+pub fn StereoZdfBand.set_params(mut s: StereoZdfBand, mode: SvfMode, freq_hz: f64, q: f64, gain_db: f64, sr: f64) {
+    if mode == .Bypass {
+        s.active = false
+        return
+    }
+    let max_f = sr * 0.48
+    let fc = std.f64.clamp(freq_hz, 12.0, max_f)
+    let qc = std.f64.clamp(q, 0.25, 18.0)
+    let g_base = std.f64.tan(PI * fc / sr)
+    let amp = std.f64.pow(10.0, gain_db * 0.025)
+
+    let g: f64 = g_base
+    let k: f64 = 1.0 / qc
+    let m0: f64 = 1.0
+    let m1: f64 = 0.0
+    let m2: f64 = 0.0
+
+    match mode {
+        .HighPass => {
+            m0 = 1.0
+            m1 = -k
+            m2 = -1.0
+        }
+        .LowPass => {
+            m0 = 0.0
+            m1 = 0.0
+            m2 = 1.0
+        }
+        .Bell => {
+            k = 1.0 / (qc * amp)
+            m0 = 1.0
+            m1 = k * (amp * amp - 1.0)
+            m2 = 0.0
+        }
+        .LowShelf => {
+            g = g_base / std.f64.sqrt(amp)
+            k = 1.0 / qc
+            m0 = 1.0
+            m1 = k * (amp - 1.0)
+            m2 = amp * amp - 1.0
+        }
+        .HighShelf => {
+            g = g_base * std.f64.sqrt(amp)
+            k = 1.0 / qc
+            m0 = amp * amp
+            m1 = k * (1.0 - amp) * amp
+            m2 = 1.0 - amp * amp
+        }
+        .Bypass => {
+            s.active = false
+            return
+        }
+    }
+
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+
+    s.a1 = std.simd.f64x2.splat(a1)
+    s.a2 = std.simd.f64x2.splat(a2)
+    s.a3 = std.simd.f64x2.splat(a3)
+    s.m0 = std.simd.f64x2.splat(m0)
+    s.m1 = std.simd.f64x2.splat(m1)
+    s.m2 = std.simd.f64x2.splat(m2)
+    s.active = true
+}
+
+pub fn StereoZdfBand.reset(mut s: StereoZdfBand) {
+    let z = std.simd.f64x2.splat(0.0)
+    s.ic1eq = z
+    s.ic2eq = z
+}
+
+/// Processes one stereo `simd<f64, 2>` frame (L, R) in parallel using native WASM SIMD128 ops.
+@inline(always)
+pub fn StereoZdfBand.tick(mut s: StereoZdfBand, v0: simd<f64, 2>) -> simd<f64, 2> {
+    let v3 = std.simd.f64x2.sub(v0, s.ic2eq)
+    let v1 = std.simd.f64x2.add(std.simd.f64x2.mul(s.a1, s.ic1eq), std.simd.f64x2.mul(s.a2, v3))
+    let v2 = std.simd.f64x2.add(
+        s.ic2eq,
+        std.simd.f64x2.add(std.simd.f64x2.mul(s.a2, s.ic1eq), std.simd.f64x2.mul(s.a3, v3)),
+    )
+    let two = std.simd.f64x2.splat(2.0)
+    s.ic1eq = std.simd.f64x2.sub(std.simd.f64x2.mul(two, v1), s.ic1eq)
+    s.ic2eq = std.simd.f64x2.sub(std.simd.f64x2.mul(two, v2), s.ic2eq)
+    std.simd.f64x2.add(
+        std.simd.f64x2.mul(s.m0, v0),
+        std.simd.f64x2.add(std.simd.f64x2.mul(s.m1, v1), std.simd.f64x2.mul(s.m2, v2)),
+    )
+}
+
+/// Processes an entire stereo slice in-place with all coefficients and state held in WASM SIMD128 registers.
+/// Iterating `0..buf.len()` lets Blood's bounds prover eliminate every inner-loop bounds check.
+@inline
+pub fn StereoZdfBand.process_block(mut s: StereoZdfBand, mut buf: [simd<f64, 2>]) {
+    if !s.active {
+        return
+    }
+    let a1 = s.a1
+    let a2 = s.a2
+    let a3 = s.a3
+    let m0 = s.m0
+    let m1 = s.m1
+    let m2 = s.m2
+    let ic1 = s.ic1eq
+    let ic2 = s.ic2eq
+    let two = std.simd.f64x2.splat(2.0)
+
+    let n = buf.len()
+    for i in 0u64..n {
+        let v0 = buf[i]
+        let v3 = std.simd.f64x2.sub(v0, ic2)
+        let v1 = std.simd.f64x2.add(std.simd.f64x2.mul(a1, ic1), std.simd.f64x2.mul(a2, v3))
+        let v2 = std.simd.f64x2.add(
+            ic2,
+            std.simd.f64x2.add(std.simd.f64x2.mul(a2, ic1), std.simd.f64x2.mul(a3, v3)),
+        )
+        ic1 = std.simd.f64x2.sub(std.simd.f64x2.mul(two, v1), ic1)
+        ic2 = std.simd.f64x2.sub(std.simd.f64x2.mul(two, v2), ic2)
+        buf[i] = std.simd.f64x2.add(
+            std.simd.f64x2.mul(m0, v0),
+            std.simd.f64x2.add(std.simd.f64x2.mul(m1, v1), std.simd.f64x2.mul(m2, v2)),
+        )
+    }
+
+    s.ic1eq = ic1
+    s.ic2eq = ic2
+}
+
+/// 4-Band Studio Parametric EQ (HPF + Low-Shelf + Mid Bell + High-Shelf) in 64-bit SIMD128.
+pub struct StereoEq4 {
+    pub b0: StereoZdfBand
+    pub b1: StereoZdfBand
+    pub b2: StereoZdfBand
+    pub b3: StereoZdfBand
+}
+
+pub fn StereoEq4.default_channel(sr: f64, track_idx: u64) -> StereoEq4 {
+    let eq = StereoEq4 {
+        b0: StereoZdfBand.bypass()
+        b1: StereoZdfBand.bypass()
+        b2: StereoZdfBand.bypass()
+        b3: StereoZdfBand.bypass()
+    }
+    let t = (track_idx % 8u64).to_f64()
+    eq.b0.set_params(.HighPass, 30.0 + t * 8.0, 0.707, 0.0, sr)
+    eq.b1.set_params(.LowShelf, 140.0 + t * 15.0, 0.707, -1.5 + t * 0.4, sr)
+    eq.b2.set_params(.Bell, 600.0 + t * 280.0, 1.4, -2.0 + t * 0.55, sr)
+    eq.b3.set_params(.HighShelf, 6500.0 + t * 450.0, 0.707, 1.2 - t * 0.25, sr)
+    eq
+}
+
+@inline
+pub fn StereoEq4.process_block(mut s: StereoEq4, mut buf: [simd<f64, 2>]) {
+    s.b0.process_block(mut buf)
+    s.b1.process_block(mut buf)
+    s.b2.process_block(mut buf)
+    s.b3.process_block(mut buf)
+}

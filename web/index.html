@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FLODIUM — Phase-0 Native-Parity Proof Gate</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <span class="brand-title">FLODIUM</span>
+        <span class="brand-tag">PHASE-0 PROOF GATE</span>
+        <span id="sab-badge" class="badge">SAB CHECK</span>
+      </div>
+
+      <div class="transport">
+        <button id="btn-audio" class="primary">Start 64-Track Audio</button>
+        <button id="btn-reset">Reset Stats</button>
+
+        <div class="control-group">
+          <label for="sl-tracks">Tracks <span id="lbl-tracks">64</span></label>
+          <input id="sl-tracks" type="range" min="1" max="64" value="64" />
+        </div>
+
+        <div class="control-group">
+          <label for="sl-gain">Master <span id="lbl-gain">0.72</span></label>
+          <input id="sl-gain" type="range" min="0" max="120" value="72" />
+        </div>
+
+        <div class="control-group">
+          <button id="tog-eq" class="toggle active">ZDF EQ4</button>
+          <button id="tog-comp" class="toggle active">Comp</button>
+          <button id="tog-rev" class="toggle active">FDN Rev</button>
+          <button id="tog-lim" class="toggle active">TP Lim</button>
+        </div>
+
+        <div class="control-group">
+          <label for="sl-prims">GPU <span id="lbl-prims">120k</span></label>
+          <input id="sl-prims" type="range" min="50" max="240" step="10" value="120" />
+        </div>
+      </div>
+    </header>
+
+    <main class="viewport-wrap">
+      <canvas id="gpu-canvas"></canvas>
+      <div class="viewport-hint">
+        Drag to pan · Wheel to zoom X · Shift+Wheel to zoom Y · All 100k+ primitives rendered in 1 instanced GPU call
+      </div>
+    </main>
+
+    <footer class="gate-dock">
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">DSP Budget (64ch)</span>
+          <span id="gate-budget" class="badge">IDLE</span>
+        </div>
+        <div id="val-budget" class="metric-val">-- %</div>
+        <div id="sub-budget" class="metric-sub">Target &lt; 30% (&lt; 800 µs / 2667 µs)</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Audio Dropouts</span>
+          <span id="gate-xruns" class="badge">IDLE</span>
+        </div>
+        <div id="val-xruns" class="metric-val">0</div>
+        <div id="sub-xruns" class="metric-sub">0 / 0 blocks (48 kHz / 128 smpl)</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Audio Heap Growth</span>
+          <span id="gate-heap" class="badge">IDLE</span>
+        </div>
+        <div id="val-heap" class="metric-val">0 B</div>
+        <div id="sub-heap" class="metric-sub">Blood WASM SIMD128 (0 alloc)</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">GPU Canvas</span>
+          <span id="gate-gpu" class="badge">INIT</span>
+        </div>
+        <div id="val-fps" class="metric-val">-- FPS</div>
+        <div id="sub-gpu" class="metric-sub">WebGPU/WebGL2 · 120k prims</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Master Loudness</span>
+          <span id="gate-lufs" class="badge">BS.1770-4</span>
+        </div>
+        <div id="val-lufs" class="metric-val">-70.0 LUFS</div>
+        <div id="sub-lufs" class="metric-sub">TP: -inf dBTP · GR: 0.0 dB</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Overall Phase-0</span>
+          <span id="gate-overall" class="badge">READY</span>
+        </div>
+        <div id="val-overall" class="metric-val">STANDBY</div>
+        <div id="sub-overall" class="metric-sub">Press Start to verify live audio</div>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>

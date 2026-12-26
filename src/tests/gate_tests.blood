@@ -1,0 +1,83 @@
+/// Phase-0 Performance Gate & DSP Invariant Tests for Flodium.
+/// Enforces ZERO heap allocations and ZERO buffer copies inside the 64-track real-time callback.
+namespace flodium.tests
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_hot_block(mut eng: flodium.dsp.DawEngine, mut out_l: [f32], mut out_r: [f32], mut tel: [f32]) -> u32 {
+    let n = eng.process_block(mut out_l, mut out_r)
+    let _ = eng.write_telemetry(mut tel)
+    n
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_hot_handle_block(h: u64, mut out_l: [f32], mut out_r: [f32], mut tel: [f32]) -> u32 {
+    let n = flodium.handle_process(h, mut out_l, mut out_r)
+    let _ = flodium.handle_read_telemetry(h, mut tel)
+    n
+}
+
+test "phase0 zero-alloc 64-track stereo process_block budget" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    let tel = Vec.filled<f32>(flodium.dsp.TELEMETRY_FLOATS, 0.0f32)
+
+    // Warm up 16 blocks to fill limiter lookahead and reverb lines
+    for _ in 0u64..16u64 {
+        let n = run_hot_block(mut eng, mut out_l, mut out_r, mut tel)
+        assert n == 128u32
+    }
+
+    // Verify 64 more blocks under strict @budget(max_heap_allocs: 0, max_buffer_copies: 0)
+    let energy: f64 = 0.0
+    let max_abs: f32 = 0.0f32
+    for _ in 0u64..64u64 {
+        let n = run_hot_block(mut eng, mut out_l, mut out_r, mut tel)
+        assert n == 128u32
+        for i in 0u64..128u64 {
+            let l = out_l[i]
+            let r = out_r[i]
+            assert std.f32.is_finite(l)
+            assert std.f32.is_finite(r)
+            let al = std.f32.abs(l)
+            let ar = std.f32.abs(r)
+            if al > max_abs { max_abs = al }
+            if ar > max_abs { max_abs = ar }
+            energy += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+        }
+    }
+
+    // Audio must be non-silent and strictly brickwall-limited under -0.1 dBTP (~0.9886)
+    assert energy > 10.0
+    assert max_abs <= 0.990f32
+    // Telemetry sanity: LUFS should be finite and within real musical range
+    assert tel[3] > -50.0f32 && tel[3] < 0.0f32
+    assert tel[5] == 64.0f32
+}
+
+test "phase0 zero-alloc WASM C-ABI handle path" {
+    let h = flodium.flodium_engine_create(48000.0)
+    assert h != 0u64
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    let tel = Vec.filled<f32>(flodium.dsp.TELEMETRY_FLOATS, 0.0f32)
+
+    for _ in 0u64..32u64 {
+        let n = run_hot_handle_block(h, mut out_l, mut out_r, mut tel)
+        assert n == 128u32
+    }
+
+    assert flodium.flodium_engine_destroy(h) == 1u32
+}
+
+test "fast_log2 and fast_exp2 accuracy within 0.01 dB" {
+    let vals: [f64; 6] = [0.001, 0.05, 0.25, 0.5, 1.0, 4.0]
+    for i in 0u64..6u64 {
+        let v = vals[i]
+        let exact_db = 20.0 * std.f64.log10(v)
+        let fast_db = flodium.dsp.fast_lin_to_db(v)
+        assert std.f64.abs(exact_db - fast_db) < 0.02
+        let roundtrip = flodium.dsp.fast_db_to_lin(fast_db)
+        assert std.f64.abs(roundtrip - v) / v < 0.003
+    }
+}

@@ -1,0 +1,331 @@
+/// Flodium 64-Track Stereo Real-Time DSP Engine (SIMD128 f64x2, zero-allocation hot path).
+///
+/// Every active stereo track runs:
+///   1. Dual detuned PolyBLEP bandlimited stereo oscillators (warm musical voicing)
+///   2. 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ (HPF + LowShelf + Bell + HighShelf)
+///   3. Stereo Linked Soft-Knee Compressor
+///   4. Equal-power pan, smooth volume fader, and Reverb Send
+/// Master Bus runs:
+///   5. 64-bit (`simd<f64, 2>`) stereo summing across all active tracks
+///   6. 8-Line Orthogonal Hadamard FDN Stereo Reverb
+///   7. 64-sample Lookahead True-Peak Brickwall Limiter (-0.1 dBTP)
+///   8. BS.1770-4 K-Weighted Momentary LUFS & Stereo Peak Metering
+namespace flodium.dsp
+
+pub const MAX_TRACKS: u64 = 64u64
+pub const BLOCK_SIZE: u64 = 128u64
+
+pub const FLAG_EQ: u32 = 1u32
+pub const FLAG_COMP: u32 = 2u32
+pub const FLAG_REVERB: u32 = 4u32
+pub const FLAG_LIMITER: u32 = 8u32
+pub const FLAG_ALL: u32 = 15u32
+
+pub const TELEMETRY_FLOATS: u64 = 208u64
+
+pub struct TrackChannel {
+    pub phase_l: f64
+    pub phase_r: f64
+    pub freq_l: f64
+    pub freq_r: f64
+    pub lfo_phase: f64
+    pub lfo_inc: f64
+    pub eq: StereoEq4
+    pub comp: StereoCompressor
+    pub gain_target: f64
+    pub gain_smooth: f64
+    pub pan: f64
+    pub pan_vec: simd<f64, 2>
+    pub reverb_send: f64
+    pub peak_l: f64
+    pub peak_r: f64
+}
+
+pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
+    let semis: [f64; 12] = [
+        0.0, 2.0, 3.0, 7.0, 9.0, 10.0,
+        12.0, 14.0, 15.0, 19.0, 21.0, 22.0,
+    ]
+    let deg = semis[idx % 12u64]
+    let oct = ((idx / 12u64) % 4u64).to_f64() - 1.0
+    let midi = 50.0 + deg + oct * 12.0
+    let base_hz = 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0)
+    let detune = 1.0 + 0.0025 + (idx % 7u64).to_f64() * 0.0004
+    let pan_pos = -0.85 + 1.70 * (idx.to_f64() / 63.0)
+    let (pl, pr) = equal_power_pan(pan_pos)
+    let lfo_hz = 0.18 + (idx % 13u64).to_f64() * 0.09
+
+    TrackChannel {
+        phase_l: std.f64.fract(idx.to_f64() * 0.137)
+        phase_r: std.f64.fract(idx.to_f64() * 0.293)
+        freq_l: base_hz
+        freq_r: base_hz * detune
+        lfo_phase: std.f64.fract(idx.to_f64() * 0.19)
+        lfo_inc: lfo_hz / sr
+        eq: StereoEq4.default_channel(sr, idx)
+        comp: StereoCompressor.new(sr, -18.0, 3.0, 6.0, 8.0, 120.0, 1.5)
+        gain_target: 0.085
+        gain_smooth: 0.085
+        pan: pan_pos
+        pan_vec: std.simd.f64x2.from_array([pl, pr])
+        reverb_send: 0.18 + (idx % 5u64).to_f64() * 0.04
+        peak_l: 0.0
+        peak_r: 0.0
+    }
+}
+
+pub fn TrackChannel.set_pan(mut e: TrackChannel, pan: f64) {
+    e.pan = std.f64.clamp(pan, -1.0, 1.0)
+    let (pl, pr) = equal_power_pan(e.pan)
+    e.pan_vec = std.simd.f64x2.from_array([pl, pr])
+}
+
+/// Processes `frames` samples in-place on `tr` using an L1-resident exact-length block slice
+/// so Osc, 4-band SIMD128 ZDF EQ, Compressor, and Summing run with static bounds elimination.
+@inline
+priv fn TrackChannel.process_into(
+    mut tr: TrackChannel,
+    inv_sr: f64,
+    sc: f64,
+    flags: u32,
+    mut scratch: [simd<f64, 2>],
+    mut mix_bus: [simd<f64, 2>],
+    mut rev_bus: [simd<f64, 2>],
+) requires mix_bus.len() == scratch.len() && rev_bus.len() == scratch.len() {
+    let frames = scratch.len()
+    let use_eq = (flags & FLAG_EQ) != 0u32
+    let use_comp = (flags & FLAG_COMP) != 0u32
+    let use_rev = (flags & FLAG_REVERB) != 0u32
+
+    let dt_l = tr.freq_l * inv_sr
+    let dt_r = tr.freq_r * inv_sr
+    let ph_l = tr.phase_l
+    let ph_r = tr.phase_r
+    let lfo_p = tr.lfo_phase
+    let lfo_inc = tr.lfo_inc
+
+    let lfo_tri = 1.0 - 2.0 * std.f64.abs(lfo_p - 0.5)
+    let env_amp = 0.35 + 0.65 * lfo_tri
+    lfo_p += lfo_inc * frames.to_f64()
+    if lfo_p >= 1.0 {
+        lfo_p -= 1.0
+    }
+
+    // Stage 1: PolyBLEP stereo oscillator block
+    for i in 0u64..frames {
+        let saw_l = (2.0 * ph_l - 1.0) - poly_blep(ph_l, dt_l)
+        let saw_r = (2.0 * ph_r - 1.0) - poly_blep(ph_r, dt_r)
+        ph_l += dt_l
+        if ph_l >= 1.0 { ph_l -= 1.0 }
+        ph_r += dt_r
+        if ph_r >= 1.0 { ph_r -= 1.0 }
+        scratch[i] = std.simd.f64x2.from_array([saw_l * env_amp, saw_r * env_amp])
+    }
+    tr.phase_l = ph_l
+    tr.phase_r = ph_r
+    tr.lfo_phase = lfo_p
+
+    // Stage 2: 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ (register-resident block loop)
+    if use_eq {
+        tr.eq.process_block(mut scratch)
+    }
+
+    // Stage 3: Stereo Soft-Knee Compressor (sample-rate envelope + 4-sample ramped gain)
+    if use_comp {
+        tr.comp.process_block(mut scratch)
+    }
+
+    // Stage 4: Equal-power pan, smooth fader, peak metering, and 64-bit SIMD128 bus summing
+    let g_sm = tr.gain_smooth
+    let g_tgt = tr.gain_target
+    let pan_v = tr.pan_vec
+    let rev_send = std.simd.f64x2.splat(tr.reverb_send)
+    let pk_v = std.simd.f64x2.splat(0.0)
+
+    if use_rev {
+        for i in 0u64..frames {
+            g_sm = g_sm + sc * (g_tgt - g_sm)
+            let post = std.simd.f64x2.mul(scratch[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(g_sm)))
+            pk_v = std.simd.f64x2.max(pk_v, std.simd.f64x2.abs(post))
+            mix_bus[i] = std.simd.f64x2.add(mix_bus[i], post)
+            rev_bus[i] = std.simd.f64x2.add(rev_bus[i], std.simd.f64x2.mul(post, rev_send))
+        }
+    } else {
+        for i in 0u64..frames {
+            g_sm = g_sm + sc * (g_tgt - g_sm)
+            let post = std.simd.f64x2.mul(scratch[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(g_sm)))
+            pk_v = std.simd.f64x2.max(pk_v, std.simd.f64x2.abs(post))
+            mix_bus[i] = std.simd.f64x2.add(mix_bus[i], post)
+        }
+    }
+
+    tr.gain_smooth = g_sm
+    tr.peak_l = std.simd.f64x2.lane(pk_v, 0u64)
+    tr.peak_r = std.simd.f64x2.lane(pk_v, 1u64)
+}
+
+pub struct DawEngine {
+    pub sample_rate: f64
+    pub inv_sr: f64
+    pub playing: bool
+    pub active_tracks: u64
+    pub flags: u32
+    pub master_gain_target: f64
+    pub master_gain_smooth: f64
+    pub smooth_coeff: f64
+    pub sample_pos: u64
+    pub tracks: Vec<TrackChannel>
+    pub track_buf: Vec<simd<f64, 2>>
+    pub mix_bus: Vec<simd<f64, 2>>
+    pub rev_bus: Vec<simd<f64, 2>>
+    pub reverb: HadamardFdnReverb
+    pub limiter: LookaheadLimiter
+    pub meter: LufsMeter
+}
+
+pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let tracks = Vec.with_capacity<TrackChannel>(MAX_TRACKS)
+    for i in 0u64..MAX_TRACKS {
+        tracks.push(TrackChannel.new(sr, i))
+    }
+    let zero2 = std.simd.f64x2.splat(0.0)
+    DawEngine {
+        sample_rate: sr
+        inv_sr: 1.0 / sr
+        playing: true
+        active_tracks: MAX_TRACKS
+        flags: FLAG_ALL
+        master_gain_target: 0.72
+        master_gain_smooth: 0.72
+        smooth_coeff: one_pole_coeff(5.0, sr)
+        sample_pos: 0u64
+        tracks
+        track_buf: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
+        mix_bus: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
+        rev_bus: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
+        reverb: HadamardFdnReverb.new(sr)
+        limiter: LookaheadLimiter.new(sr, -0.1, 80.0)
+        meter: LufsMeter.new(sr)
+    }
+}
+
+pub fn DawEngine.set_active_tracks(mut e: DawEngine, count: u64) {
+    let c = if count > MAX_TRACKS { MAX_TRACKS } else { count }
+    e.active_tracks = c
+}
+
+pub fn DawEngine.set_master_gain(mut e: DawEngine, gain: f64) {
+    e.master_gain_target = std.f64.clamp(gain, 0.0, 2.0)
+}
+
+pub fn DawEngine.set_track_gain(mut e: DawEngine, idx: u64, gain: f64) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].gain_target = std.f64.clamp(gain, 0.0, 2.0)
+    }
+}
+
+pub fn DawEngine.set_track_pan(mut e: DawEngine, idx: u64, pan: f64) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].set_pan(pan)
+    }
+}
+
+/// Processes up to `BLOCK_SIZE` (128) stereo frames into `out_l` / `out_r`.
+/// Strictly ZERO heap allocations and ZERO buffer copies.
+pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f32]) -> u32 {
+    let n_out = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
+    let frames = if n_out > BLOCK_SIZE { BLOCK_SIZE } else { n_out }
+    if frames == 0u64 {
+        return 0u32
+    }
+
+    if !e.playing {
+        for i in 0u64..frames {
+            out_l[i] = 0.0f32
+            out_r[i] = 0.0f32
+        }
+        e.meter.reset_block_peaks()
+        for t in 0u64..MAX_TRACKS {
+            e.tracks[t].peak_l *= 0.85
+            e.tracks[t].peak_r *= 0.85
+        }
+        return frames.to_u32()
+    }
+
+    let zero2 = std.simd.f64x2.splat(0.0)
+    for i in 0u64..frames {
+        e.mix_bus[i] = zero2
+        e.rev_bus[i] = zero2
+    }
+
+    let flags = e.flags
+    let use_rev = (flags & FLAG_REVERB) != 0u32
+    let use_lim = (flags & FLAG_LIMITER) != 0u32
+
+    let inv_sr = e.inv_sr
+    let sc = e.smooth_coeff
+    let n_tracks = e.active_tracks
+
+    for t in 0u64..n_tracks {
+        e.tracks[t].process_into(
+            inv_sr,
+            sc,
+            flags,
+            mut e.track_buf[0u64..frames],
+            mut e.mix_bus[0u64..frames],
+            mut e.rev_bus[0u64..frames],
+        )
+    }
+
+    for t in n_tracks..MAX_TRACKS {
+        e.tracks[t].peak_l *= 0.85
+        e.tracks[t].peak_r *= 0.85
+    }
+
+    e.meter.reset_block_peaks()
+    e.limiter.last_true_peak = 0.0
+    let mg_sm = e.master_gain_smooth
+    let mg_tgt = e.master_gain_target
+
+    for i in 0u64..frames {
+        let dry = e.mix_bus[i]
+        let wet = if use_rev { e.reverb.tick(e.rev_bus[i]) } else { zero2 }
+        mg_sm = mg_sm + sc * (mg_tgt - mg_sm)
+        let summed = std.simd.f64x2.mul(std.simd.f64x2.add(dry, wet), std.simd.f64x2.splat(mg_sm))
+        let final_v = if use_lim { e.limiter.tick(summed) } else { summed }
+        e.meter.tick(final_v)
+        out_l[i] = std.simd.f64x2.lane(final_v, 0u64).to_f32()
+        out_r[i] = std.simd.f64x2.lane(final_v, 1u64).to_f32()
+    }
+
+    e.master_gain_smooth = mg_sm
+    e.meter.commit_block()
+    e.sample_pos += frames
+    frames.to_u32()
+}
+
+/// Copies compact telemetry into caller's pre-allocated `f32` slice (zero allocations).
+pub fn DawEngine.write_telemetry(e: DawEngine, mut dst: [f32]) -> u32 {
+    if dst.len() < TELEMETRY_FLOATS {
+        return 0u32
+    }
+    dst[0] = e.meter.peak_l.to_f32()
+    dst[1] = e.meter.peak_r.to_f32()
+    dst[2] = e.limiter.last_true_peak.to_f32()
+    dst[3] = e.meter.momentary_lufs.to_f32()
+    dst[4] = e.limiter.last_gr_db.to_f32()
+    dst[5] = e.active_tracks.to_f32()
+    dst[6] = e.flags.to_f32()
+    dst[7] = (e.sample_pos & 0x00FF_FFFFu64).to_f32()
+    for k in 8u64..16u64 {
+        dst[k] = 0.0f32
+    }
+    for i in 0u64..MAX_TRACKS {
+        let base = 16u64 + i * 3u64
+        dst[base] = e.tracks[i].peak_l.to_f32()
+        dst[base + 1u64] = e.tracks[i].peak_r.to_f32()
+        dst[base + 2u64] = e.tracks[i].comp.gain_reduction_db.to_f32()
+    }
+    TELEMETRY_FLOATS.to_u32()
+}
