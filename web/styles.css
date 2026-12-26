@@ -625,3 +625,132 @@ select {
   background: var(--amber);
 }
 
+/* Phase-3 Record, Clip Inspector & Pro Piano Roll */
+button.rec-btn.active {
+  background: rgba(255, 94, 108, 0.22);
+  border-color: var(--coral);
+  color: var(--coral);
+}
+
+.clip-inspector {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  right: 198px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(17, 23, 24, 0.94);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+
+.insp-tag {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 2px;
+  background: var(--mint-dim);
+  color: var(--mint-bright);
+  border: 1px solid var(--mint);
+}
+
+.insp-name {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.insp-pos, .insp-meta {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.insp-lbl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.insp-lbl input[type="range"] {
+  width: 56px;
+}
+
+.pr-host {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-void);
+}
+
+.pr-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding: 4px 8px 6px;
+  gap: 4px;
+}
+
+.pr-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.pr-lbl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.pr-lbl input[type="range"] {
+  width: 56px;
+}
+
+.pr-lane-tabs {
+  display: flex;
+  gap: 3px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
+.pr-canvases {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-height: 0;
+}
+
+.pr-canvas, .expr-canvas {
+  width: 100%;
+  display: block;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--bg-void);
+  cursor: crosshair;
+}
+
+.pr-canvas {
+  flex: 1;
+  min-height: 82px;
+}
+
+.expr-canvas {
+  height: 46px;
+  flex-shrink: 0;
+}
+
+

@@ -23,6 +23,7 @@ import {
   SRC_VA_SYNTH,
   SRC_FM_SYNTH,
   SRC_SAMPLER,
+  SRC_AUDIO_CLIP,
   BUS_RETURN_CONVOLVER,
   TEL_SPECTRUM_OFFSET,
   SPECTRUM_BINS,
@@ -34,6 +35,7 @@ const PRESETS = {
   [SRC_VA_SYNTH]: ['Moog Sub Bass', 'Prophet Brass', 'Juno Warm Pad', 'Mint Acid Pluck'],
   [SRC_FM_SYNTH]: ['DX7 Rhodes E-Piano', 'Lately FM Bass', 'Crystal Glass Bell', 'Mint Choir Pad'],
   [SRC_SAMPLER]: ['Acoustic Piano', 'Warm Rhodes', '808 Sub Bass', 'Studio Perc Hit'],
+  [SRC_AUDIO_CLIP]: ['Audio Stem Clip'],
 };
 
 const MACROS = {
@@ -135,7 +137,7 @@ export class DeviceRackController {
 
   getActiveInstKind() {
     const sk = this.sourceKinds[this.selectedTrack];
-    return sk >= SRC_VA_SYNTH ? sk : SRC_VA_SYNTH;
+    return sk >= SRC_VA_SYNTH && sk <= SRC_SAMPLER ? sk : SRC_VA_SYNTH;
   }
 
   pushNoteOn(note, vel = 0.85) {
@@ -294,6 +296,7 @@ export class DeviceRackController {
               <option value="1" ${sk === 1 ? 'selected' : ''}>VA Ladder 2x</option>
               <option value="2" ${sk === 2 ? 'selected' : ''}>4-Op FM Synth</option>
               <option value="3" ${sk === 3 ? 'selected' : ''}>Stereo Sampler</option>
+              <option value="4" ${sk === 4 ? 'selected' : ''}>Audio Clip</option>
             </select>
             <select data-preset-sel>${presetOpts}</select>
             <span class="badge" data-midi-badge>${this.midiStatus}</span>

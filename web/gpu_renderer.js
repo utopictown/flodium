@@ -19,7 +19,7 @@ import {
 const FLOATS_PER_INST = 8; // [x, y, w, h, r, g, b, aAndRadius]
 const BYTES_PER_INST = FLOATS_PER_INST * 4;
 const MAX_STATIC_INSTANCES = 262144;
-const MAX_DYNAMIC_INSTANCES = 1024;
+const MAX_DYNAMIC_INSTANCES = 2048;
 const METER_STRIP_W = 188;
 const WORLD_WIDTH = 4800;
 const TRACK_H = 18;
@@ -278,6 +278,9 @@ export class FlodiumGpuRenderer {
 
     this.targetPrimitives = 120000;
     this.totalPrimitivesDrawn = 0;
+    this.overlayClips = [];
+    this.selectedClipId = null;
+    this.punchState = { loopEnabled: true, loopStart: 0, loopEnd: 16, punchEnabled: false, punchIn: 4, punchOut: 12, recEnabled: false };
 
     // WebGPU handles
     this.device = null;
@@ -299,6 +302,42 @@ export class FlodiumGpuRenderer {
     this.glStaticBuf = null;
     this.glDynamicBuf = null;
     this.glLoc = null;
+  }
+
+  setOverlayClips(clips, selectedClipId, punchState) {
+    this.overlayClips = clips || [];
+    this.selectedClipId = selectedClipId;
+    if (punchState) this.punchState = punchState;
+  }
+
+  beatToWorldX(beat) {
+    return (beat / 16.0) * (WORLD_WIDTH * 0.25);
+  }
+
+  worldXToBeat(wx) {
+    return (wx / (WORLD_WIDTH * 0.25)) * 16.0;
+  }
+
+  screenToWorld(sx, sy) {
+    return {
+      wx: sx / this.zoomX + this.camX,
+      wy: sy / this.zoomY + this.camY,
+      beat: this.worldXToBeat(sx / this.zoomX + this.camX),
+      track: Math.floor((sy / this.zoomY + this.camY) / TRACK_H),
+    };
+  }
+
+  getClipScreenRect(clip) {
+    const wx = this.beatToWorldX(clip.startBeat);
+    const ww = Math.max(12, this.beatToWorldX(clip.lenBeats));
+    const wy = clip.track * TRACK_H + 1;
+    const wh = TRACK_H - 2;
+    return {
+      x: (wx - this.camX) * this.zoomX,
+      y: (wy - this.camY) * this.zoomY,
+      w: ww * this.zoomX,
+      h: wh * this.zoomY,
+    };
   }
 
   async init() {
@@ -581,8 +620,107 @@ export class FlodiumGpuRenderer {
     const d = this.dynamicData;
     let n = 0;
 
+    // 0. Loop & Punch braces (screen-space timeline region)
+    const ps = this.punchState;
+    if (ps && ps.loopEnabled) {
+      const lx0 = Math.max(0, (this.beatToWorldX(ps.loopStart) - this.camX) * this.zoomX);
+      const lx1 = Math.min(clipRight, (this.beatToWorldX(ps.loopEnd) - this.camX) * this.zoomX);
+      if (lx1 > lx0) {
+        n = writeInst(d, n, lx0, 0, lx1 - lx0, 4, C_MINT, 0.85, 0);
+      }
+    }
+    if (ps && ps.punchEnabled) {
+      const px0 = Math.max(0, (this.beatToWorldX(ps.punchIn) - this.camX) * this.zoomX);
+      const px1 = Math.min(clipRight, (this.beatToWorldX(ps.punchOut) - this.camX) * this.zoomX);
+      if (px1 > px0) {
+        n = writeInst(d, n, px0, 4, px1 - px0, 4, C_CORAL, ps.recEnabled ? 0.92 : 0.55, 0);
+        n = writeInst(d, n, px0, 4, 1.5, H, C_CORAL, ps.recEnabled ? 0.55 : 0.25, 0);
+        n = writeInst(d, n, px1, 4, 1.5, H, C_CORAL, ps.recEnabled ? 0.55 : 0.25, 0);
+      }
+    }
+
+    // 0.5 Interactive Arrangement Clips (Tracks 0..3 + split clips)
+    const clips = this.overlayClips;
+    const selId = this.selectedClipId;
+    for (let i = 0; i < clips.length && n + 20 < MAX_DYNAMIC_INSTANCES; i++) {
+      const c = clips[i];
+      const r = this.getClipScreenRect(c);
+      if (r.x + r.w < 0 || r.x > clipRight || r.y + r.h < 0 || r.y > H) continue;
+      const cx0 = Math.max(0, r.x);
+      const cx1 = Math.min(clipRight, r.x + r.w);
+      const cw = cx1 - cx0;
+      if (cw <= 1) continue;
+      const isMidi = c.kind === 'midi';
+      const isSel = c.uid === selId;
+      const bodyCol = isMidi ? [0.10, 0.26, 0.23] : [0.11, 0.22, 0.24];
+      const hdrCol = isMidi ? C_MINT : (c.warpEnabled ? C_AMBER : C_MINT_DEEP);
+      n = writeInst(d, n, cx0, r.y, cw, r.h, bodyCol, isSel ? 0.94 : 0.84, 2);
+      n = writeInst(d, n, cx0, r.y, cw, 3.0, hdrCol, 0.95, 1);
+
+      // Audio clip fade-in/fade-out slope markers
+      if (!isMidi) {
+        const fiW = Math.min(cw * 0.45, this.beatToWorldX(c.fadeInBeats || 0) * this.zoomX);
+        const foW = Math.min(cw * 0.45, this.beatToWorldX(c.fadeOutBeats || 0) * this.zoomX);
+        if (fiW > 2) {
+          for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
+            const frac = (s + 1) / 3;
+            n = writeInst(d, n, r.x + fiW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, fiW / 3), r.h * frac, C_MINT_BRIGHT, 0.22, 0);
+          }
+        }
+        if (foW > 2) {
+          for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
+            const frac = (3 - s) / 3;
+            n = writeInst(d, n, r.x + r.w - foW + foW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, foW / 3), r.h * frac, C_MINT_BRIGHT, 0.22, 0);
+          }
+        }
+      } else if (c.notes && c.notes.length > 0 && cw > 14) {
+        // Mini note preview bars inside MIDI clip
+        const maxDraw = Math.min(c.notes.length, 16);
+        for (let ni = 0; ni < maxDraw && n < MAX_DYNAMIC_INSTANCES; ni++) {
+          const nt = c.notes[ni];
+          const nb = c.startBeat + (nt.startBeat - (c.offsetBeats || 0));
+          if (nb < c.startBeat || nb >= c.startBeat + c.lenBeats) continue;
+          const nx = (this.beatToWorldX(nb) - this.camX) * this.zoomX;
+          const nw = Math.max(2, Math.min(r.x + r.w - nx, this.beatToWorldX(nt.durBeat) * this.zoomX));
+          if (nx + nw < cx0 || nx > cx1) continue;
+          const pyNorm = 1 - Math.max(0, Math.min(1, (nt.pitch - 36) / 48));
+          const ny = r.y + 4 + pyNorm * Math.max(2, r.h - 7);
+          n = writeInst(d, n, Math.max(cx0, nx), ny, nw, 2.0, C_MINT_BRIGHT, 0.85, 0);
+        }
+      }
+
+      // Highlight selected clip outline & right-edge resize grip
+      if (isSel) {
+        n = writeInst(d, n, cx0, r.y, cw, 1.5, C_MINT_BRIGHT, 0.99, 0);
+        n = writeInst(d, n, cx0, r.y + r.h - 1.5, cw, 1.5, C_MINT_BRIGHT, 0.99, 0);
+        n = writeInst(d, n, cx0, r.y, 1.5, r.h, C_MINT_BRIGHT, 0.99, 0);
+        n = writeInst(d, n, cx1 - 2.5, r.y, 2.5, r.h, C_MINT_BRIGHT, 0.99, 0);
+      }
+    }
+
+    // Highlight overlapping crossfade zones on the same track in amber
+    for (let i = 0; i < clips.length && n + 4 < MAX_DYNAMIC_INSTANCES; i++) {
+      const a = clips[i];
+      if (a.kind !== 'audio') continue;
+      for (let j = i + 1; j < clips.length && n + 4 < MAX_DYNAMIC_INSTANCES; j++) {
+        const b = clips[j];
+        if (b.kind !== 'audio' || b.track !== a.track) continue;
+        const ov0 = Math.max(a.startBeat, b.startBeat);
+        const ov1 = Math.min(a.startBeat + a.lenBeats, b.startBeat + b.lenBeats);
+        if (ov1 - ov0 > 0.01) {
+          const ox0 = Math.max(0, (this.beatToWorldX(ov0) - this.camX) * this.zoomX);
+          const ox1 = Math.min(clipRight, (this.beatToWorldX(ov1) - this.camX) * this.zoomX);
+          const oy = (a.track * TRACK_H + 1 - this.camY) * this.zoomY;
+          const oh = (TRACK_H - 2) * this.zoomY;
+          if (ox1 > ox0) {
+            n = writeInst(d, n, ox0, oy, ox1 - ox0, oh, C_AMBER, 0.36, 0);
+          }
+        }
+      }
+    }
+
     // 1. Live playhead cursor in timeline region
-    const worldPlayX = (samplePosNormalized * WORLD_WIDTH) % WORLD_WIDTH;
+    const worldPlayX = this.beatToWorldX(samplePosNormalized * 16.0);
     const screenPlayX = (worldPlayX - this.camX) * this.zoomX;
     if (screenPlayX >= 0 && screenPlayX <= clipRight) {
       n = writeInst(d, n, screenPlayX - 0.75, 0, 1.5, H, C_MINT_BRIGHT, 0.96, 0);

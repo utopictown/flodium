@@ -266,6 +266,157 @@ pub fn flodium_engine_load_convolver_ir(handle: u64, ir_l: [f32], ir_r: [f32]) -
     1u32
 }
 
+// ── Phase-3 Arrangement, MIDI Sequencer, Audio Clips & Warp Exports ──
+
+@export("flodium_engine_set_seq_enabled")
+pub fn flodium_engine_set_seq_enabled(handle: u64, enabled: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_seq_enabled(enabled != 0u32)
+    1u32
+}
+
+@export("flodium_engine_set_record_punch")
+pub fn flodium_engine_set_record_punch(
+    handle: u64,
+    bits: u32,
+    in_beat: f32,
+    out_beat: f32,
+    clip_id: u32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_record_punch(bits, in_beat.to_f64(), out_beat.to_f64(), clip_id)
+    1u32
+}
+
+@export("flodium_engine_midi_clip_upsert")
+pub fn flodium_engine_midi_clip_upsert(
+    handle: u64,
+    clip_id: u32,
+    track: u32,
+    inst_kind: u32,
+    start_beat: f32,
+    len_beats: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_clip_upsert(clip_id, track, inst_kind, start_beat.to_f64(), len_beats.to_f64()) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_clip_split")
+pub fn flodium_engine_midi_clip_split(handle: u64, clip_id: u32, split_beat: f32) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return -1i32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.midi_clip_split(clip_id, split_beat.to_f64())
+}
+
+@export("flodium_engine_midi_note_upsert")
+pub fn flodium_engine_midi_note_upsert(
+    handle: u64,
+    clip_id: u32,
+    note_idx: u32,
+    pitch: u32,
+    vel: f32,
+    start_beat: f32,
+    dur_beat: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_note_upsert(clip_id, note_idx, pitch, vel.to_f64(), start_beat.to_f64(), dur_beat.to_f64()) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_note_delete")
+pub fn flodium_engine_midi_note_delete(handle: u64, clip_id: u32, note_idx: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_note_delete(clip_id, note_idx) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_cc_upsert")
+pub fn flodium_engine_midi_cc_upsert(
+    handle: u64,
+    clip_id: u32,
+    cc_idx: u32,
+    cc_kind: u32,
+    beat: f32,
+    value: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_cc_upsert(clip_id, cc_idx, cc_kind, beat.to_f64(), value.to_f64()) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_clip_quantize")
+pub fn flodium_engine_midi_clip_quantize(
+    handle: u64,
+    clip_id: u32,
+    grid: f32,
+    swing: f32,
+    strength: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_clip_quantize(clip_id, grid.to_f64(), swing.to_f64(), strength.to_f64()) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_clip_scale_lock")
+pub fn flodium_engine_midi_clip_scale_lock(handle: u64, clip_id: u32, root: u32, scale_id: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_clip_scale_lock(clip_id, root, scale_id) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_audio_clip_upsert")
+pub fn flodium_engine_audio_clip_upsert(
+    handle: u64,
+    clip_id: u32,
+    track_idx: u32,
+    pool_id: u32,
+    start_beat: f32,
+    len_beats: f32,
+    src_offset_sec: f32,
+    fade_in_beats: f32,
+    fade_out_beats: f32,
+    curve_warp_bits: u32,
+    gain: f32,
+    warp_ratio: f32,
+    pitch_semi: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    let ok = eng.audio_clip_upsert(
+        clip_id,
+        track_idx,
+        pool_id,
+        start_beat.to_f64(),
+        len_beats.to_f64(),
+        src_offset_sec.to_f64(),
+        fade_in_beats.to_f64(),
+        fade_out_beats.to_f64(),
+        curve_warp_bits & 3u32,
+        gain.to_f64(),
+        (curve_warp_bits & 4u32) != 0u32,
+        warp_ratio.to_f64(),
+        pitch_semi.to_f64(),
+    )
+    if ok { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_audio_clip_split")
+pub fn flodium_engine_audio_clip_split(handle: u64, clip_id: u32, split_beat: f32, xfade_beats: f32) -> i32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return -1i32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.audio_clip_split(clip_id, split_beat.to_f64(), xfade_beats.to_f64())
+}
+
+@export("flodium_engine_load_audio_pool")
+pub fn flodium_engine_load_audio_pool(handle: u64, pool_id: u32, pcm_l: [f32], pcm_r: [f32]) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.load_audio_pool(pool_id, pcm_l, pcm_r) { 1u32 } else { 0u32 }
+}
+
 pub fn handle_process(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> u32 {
     let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
     defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
@@ -323,6 +474,18 @@ pub fn root(flag: u32) -> u32 {
         let tiny: [f32; 8] = [0.0f32; 8]
         let _ = flodium_engine_load_sampler_pcm(h, 60u32, 0u32, 0u32, tiny, tiny)
         let _ = flodium_engine_load_convolver_ir(h, tiny, tiny)
+        let _ = flodium_engine_set_seq_enabled(h, 0u32)
+        let _ = flodium_engine_set_record_punch(h, 0u32, 4.0f32, 12.0f32, 0u32)
+        let _ = flodium_engine_midi_clip_upsert(h, 0u32, 0u32, dsp.SRC_VA_SYNTH, 0.0f32, 16.0f32)
+        let _ = flodium_engine_midi_clip_split(h, 0u32, 8.0f32)
+        let _ = flodium_engine_midi_note_upsert(h, 0u32, 0u32, 60u32, 0.8f32, 0.0f32, 1.0f32)
+        let _ = flodium_engine_midi_note_delete(h, 0u32, 0u32)
+        let _ = flodium_engine_midi_cc_upsert(h, 0u32, 0u32, daw.CC_MOD, 0.0f32, 0.5f32)
+        let _ = flodium_engine_midi_clip_quantize(h, 0u32, 0.25f32, 0.0f32, 1.0f32)
+        let _ = flodium_engine_midi_clip_scale_lock(h, 0u32, 2u32, 3u32)
+        let _ = flodium_engine_audio_clip_upsert(h, 0u32, 3u32, 0u32, 0.0f32, 8.0f32, 0.0f32, 0.25f32, 0.25f32, 5u32, 0.85f32, 1.0f32, 0.0f32)
+        let _ = flodium_engine_audio_clip_split(h, 0u32, 4.0f32, 0.25f32)
+        let _ = flodium_engine_load_audio_pool(h, 0u32, tiny, tiny)
         let l: [f32; 128] = [0.0f32; 128]
         let r: [f32; 128] = [0.0f32; 128]
         let _ = flodium_engine_process(h, mut l, mut r)

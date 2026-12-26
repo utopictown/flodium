@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FLODIUM — Blood WASM DAW (Phase 2: Instruments, EQ+FFT &amp; Convolver)</title>
+  <title>FLODIUM — Blood WASM DAW (Phase 3: Arrangement, Warp &amp; Piano Roll)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -20,6 +20,13 @@
         <button id="btn-rewind" title="Return to 1.1.1">|&lt;</button>
         <button id="btn-audio" class="primary">Play 64-Ch</button>
         <div id="clock-readout" class="clock-box">001.1.00</div>
+
+        <div class="control-group">
+          <button id="tog-seq" class="toggle" title="Enable Arrangement MIDI &amp; Audio Clip playback">Arrange</button>
+          <button id="tog-rec" class="toggle rec-btn" title="Arm MIDI Clip recording">Rec</button>
+          <button id="tog-punch" class="toggle" title="Enable Punch-In/Out recording window (beats 4–12)">Punch</button>
+          <button id="btn-split" title="Split selected clip with equal-power crossfade (Shift+S)">Split</button>
+        </div>
 
         <div class="control-group">
           <label for="sl-bpm">BPM <span id="lbl-bpm">124</span></label>
@@ -54,25 +61,28 @@
 
     <main class="viewport-wrap">
       <canvas id="gpu-canvas"></canvas>
-      <div class="viewport-hint">
-        Drag to pan · Wheel zoom X · Shift+Wheel zoom Y · VA/FM/Sampler + ZDF EQ+FFT + True-Stereo Convolver
-      </div>
+      <div id="clip-inspector" class="clip-inspector"></div>
     </main>
 
     <footer class="bottom-dock">
       <div class="dock-bar">
         <div class="dock-tabs">
-          <button id="tab-devices" class="dock-tab active">Device Chain &amp; FX</button>
+          <button id="tab-pianoroll" class="dock-tab active">Piano Roll</button>
+          <button id="tab-devices" class="dock-tab">Device Chain &amp; FX</button>
           <button id="tab-mixer" class="dock-tab">Mixer &amp; Routing (64 Ch + 8 Buses)</button>
           <button id="tab-perf" class="dock-tab">Performance Gate HUD</button>
         </div>
         <div class="dock-meta">
-          <span id="dock-summary">Phase 2 · VA/FM/Sampler · ZDF EQ4 + FFT · True-Stereo Conv IR · Auto-PDC</span>
+          <span id="dock-summary">Phase 3 · Arrangement · Warp + Crossfade · Pro Piano Roll · Auto-PDC</span>
           <button id="btn-collapse-dock">Hide Dock</button>
         </div>
       </div>
 
-      <div id="pane-devices" class="dock-pane active">
+      <div id="pane-pianoroll" class="dock-pane active">
+        <div id="piano-roll" class="pr-host"></div>
+      </div>
+
+      <div id="pane-devices" class="dock-pane">
         <div id="device-rack" class="device-scroll"></div>
       </div>
 

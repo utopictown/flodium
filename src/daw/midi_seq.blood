@@ -1,0 +1,420 @@
+/// Phase-3 Sample-Accurate MIDI Sequencer, Non-Destructive Clips,
+/// Scale Lock, Quantize + Swing, CC/Pitch-Bend Lanes, and Punch/Loop Recording.
+/// Strictly zero heap allocations after `MidiSequencer.new()`.
+namespace flodium.daw
+
+pub const MAX_MIDI_CLIPS: u64 = 32u64
+pub const MAX_NOTES_PER_CLIP: u64 = 128u64
+pub const MAX_CC_PER_CLIP: u64 = 64u64
+pub const MAX_MIDI_EVENTS: u64 = 128u64
+
+pub const CC_MOD: u32 = 0u32
+pub const CC_PITCH_BEND: u32 = 1u32
+pub const CC_EXPRESSION: u32 = 2u32
+
+pub const EV_NOTE_ON: u32 = 1u32
+pub const EV_NOTE_OFF: u32 = 2u32
+pub const EV_CC_MOD: u32 = 3u32
+pub const EV_PITCH_BEND: u32 = 4u32
+
+@derive(Copy)
+pub struct MidiNote {
+    pub active: bool
+    pub pitch: u32
+    pub vel: f64
+    pub start_beat: f64
+    pub dur_beat: f64
+}
+
+pub fn MidiNote.empty() -> MidiNote {
+    MidiNote { active: false, pitch: 60u32, vel: 0.8, start_beat: 0.0, dur_beat: 0.5 }
+}
+
+@derive(Copy)
+pub struct MidiCcPoint {
+    pub active: bool
+    pub cc_kind: u32
+    pub beat: f64
+    pub value: f64
+}
+
+pub fn MidiCcPoint.empty() -> MidiCcPoint {
+    MidiCcPoint { active: false, cc_kind: CC_MOD, beat: 0.0, value: 0.5 }
+}
+
+@derive(Copy)
+pub struct MidiEvent {
+    pub kind: u32
+    pub inst_kind: u32
+    pub data0: u32
+    pub val: f64
+}
+
+pub fn MidiEvent.empty() -> MidiEvent {
+    MidiEvent { kind: 0u32, inst_kind: 0u32, data0: 0u32, val: 0.0 }
+}
+
+/// Pure pitch-class membership test for built-in musical scales:
+///   0 = Chromatic, 1 = Major, 2 = Natural Minor, 3 = Dorian, 4 = Minor Pentatonic, 5 = Harmonic Minor
+priv fn in_scale_mask(semi: u32, scale_id: u32) -> bool {
+    let s = semi % 12u32
+    if scale_id == 1u32 {
+        s == 0u32 || s == 2u32 || s == 4u32 || s == 5u32 || s == 7u32 || s == 9u32 || s == 11u32
+    } else if scale_id == 2u32 {
+        s == 0u32 || s == 2u32 || s == 3u32 || s == 5u32 || s == 7u32 || s == 8u32 || s == 10u32
+    } else if scale_id == 3u32 {
+        s == 0u32 || s == 2u32 || s == 3u32 || s == 5u32 || s == 7u32 || s == 9u32 || s == 10u32
+    } else if scale_id == 4u32 {
+        s == 0u32 || s == 3u32 || s == 5u32 || s == 7u32 || s == 10u32
+    } else if scale_id == 5u32 {
+        s == 0u32 || s == 2u32 || s == 3u32 || s == 5u32 || s == 7u32 || s == 8u32 || s == 11u32
+    } else {
+        true
+    }
+}
+
+/// Snaps `pitch` (0..127) to the nearest pitch inside `(root, scale_id)`. Ties round down.
+pub fn scale_snap(pitch: u32, root: u32, scale_id: u32) -> u32 {
+    if scale_id == 0u32 {
+        return if pitch > 127u32 { 127u32 } else { pitch }
+    }
+    let p = if pitch > 127u32 { 127u32 } else { pitch }
+    let r = root % 12u32
+    let rel = (p + 12u32 - r) % 12u32
+    if in_scale_mask(rel, scale_id) {
+        return p
+    }
+    for d in 1u32..7u32 {
+        if p >= d {
+            let dn = p - d
+            let rel_dn = (dn + 12u32 - r) % 12u32
+            if in_scale_mask(rel_dn, scale_id) {
+                return dn
+            }
+        }
+        let up = p + d
+        if up <= 127u32 {
+            let rel_up = (up + 12u32 - r) % 12u32
+            if in_scale_mask(rel_up, scale_id) {
+                return up
+            }
+        }
+    }
+    p
+}
+
+pub struct MidiClip {
+    pub id: u32
+    pub active: bool
+    pub track_idx: u32
+    pub inst_kind: u32
+    pub start_beat: f64
+    pub len_beats: f64
+    pub offset_beats: f64
+    pub notes: Vec<MidiNote>
+    pub ccs: Vec<MidiCcPoint>
+}
+
+pub fn MidiClip.empty(id: u32) -> MidiClip {
+    MidiClip {
+        id
+        active: false
+        track_idx: 0u32
+        inst_kind: 1u32
+        start_beat: 0.0
+        len_beats: 4.0
+        offset_beats: 0.0
+        notes: Vec.filled<MidiNote>(MAX_NOTES_PER_CLIP, MidiNote.empty())
+        ccs: Vec.filled<MidiCcPoint>(MAX_CC_PER_CLIP, MidiCcPoint.empty())
+    }
+}
+
+pub fn MidiClip.upsert_note(mut c: MidiClip, idx: u64, pitch: u32, vel: f64, start_beat: f64, dur_beat: f64) -> bool {
+    if idx >= MAX_NOTES_PER_CLIP {
+        return false
+    }
+    let p = if pitch > 127u32 { 127u32 } else { pitch }
+    let v = std.f64.clamp(vel, 0.05, 1.0)
+    let sb = if start_beat < 0.0 { 0.0 } else { start_beat }
+    let db = if dur_beat < 0.03125 { 0.03125 } else { dur_beat }
+    c.notes[idx] = MidiNote { active: true, pitch: p, vel: v, start_beat: sb, dur_beat: db }
+    true
+}
+
+pub fn MidiClip.delete_note(mut c: MidiClip, idx: u64) -> bool {
+    if idx >= MAX_NOTES_PER_CLIP {
+        return false
+    }
+    c.notes[idx].active = false
+    true
+}
+
+pub fn MidiClip.upsert_cc(mut c: MidiClip, idx: u64, cc_kind: u32, beat: f64, value: f64) -> bool {
+    if idx >= MAX_CC_PER_CLIP {
+        return false
+    }
+    let b = if beat < 0.0 { 0.0 } else { beat }
+    c.ccs[idx] = MidiCcPoint { active: true, cc_kind, beat: b, value }
+    true
+}
+
+/// Quantizes active note start times to `grid_beats` with odd-step swing and strength blend.
+pub fn MidiClip.quantize_swing(mut c: MidiClip, grid_beats: f64, swing: f64, strength: f64) {
+    let g = std.f64.clamp(grid_beats, 0.0625, 4.0)
+    let sw = std.f64.clamp(swing, 0.0, 1.0)
+    let st = std.f64.clamp(strength, 0.0, 1.0)
+    for i in 0u64..MAX_NOTES_PER_CLIP {
+        if !c.notes[i].active { continue }
+        let sb = c.notes[i].start_beat
+        let step_f = std.f64.floor(sb / g + 0.5)
+        let step_i = if step_f < 0.0 { 0u64 } else { step_f.to_u64() }
+        let swing_off = if (step_i & 1u64) == 1u64 { sw * 0.33 * g } else { 0.0 }
+        let target = step_i.to_f64() * g + swing_off
+        c.notes[i].start_beat = sb + st * (target - sb)
+    }
+}
+
+pub fn MidiClip.apply_scale_lock(mut c: MidiClip, root: u32, scale_id: u32) {
+    for i in 0u64..MAX_NOTES_PER_CLIP {
+        if !c.notes[i].active { continue }
+        c.notes[i].pitch = scale_snap(c.notes[i].pitch, root, scale_id)
+    }
+}
+
+pub struct MidiSequencer {
+    pub clips: Vec<MidiClip>
+    pub events: Vec<MidiEvent>
+    pub event_count: u64
+    pub rec_enabled: bool
+    pub punch_enabled: bool
+    pub punch_in_beat: f64
+    pub punch_out_beat: f64
+    pub rec_clip_id: u32
+    pub rec_grid: f64
+    pub rec_scale_root: u32
+    pub rec_scale_id: u32
+    pub rec_cursor: u64
+}
+
+pub fn MidiSequencer.new() -> MidiSequencer {
+    let clips = Vec.with_capacity<MidiClip>(MAX_MIDI_CLIPS)
+    for i in 0u64..MAX_MIDI_CLIPS {
+        clips.push(MidiClip.empty(i.to_u32()))
+    }
+    let seq = MidiSequencer {
+        clips
+        events: Vec.filled<MidiEvent>(MAX_MIDI_EVENTS, MidiEvent.empty())
+        event_count: 0u64
+        rec_enabled: false
+        punch_enabled: false
+        punch_in_beat: 4.0
+        punch_out_beat: 12.0
+        rec_clip_id: 0u32
+        rec_grid: 0.25
+        rec_scale_root: 2u32 // D
+        rec_scale_id: 0u32   // Chromatic
+        rec_cursor: 0u64
+    }
+
+    // Seed Clip 0: Track 0 / VA Synth (1) — D minor bassline over 16 beats
+    seq.clips[0].active = true
+    seq.clips[0].track_idx = 0u32
+    seq.clips[0].inst_kind = 1u32
+    seq.clips[0].start_beat = 0.0
+    seq.clips[0].len_beats = 16.0
+    let bass_p: [u32; 8] = [38u32, 38u32, 41u32, 43u32, 45u32, 43u32, 41u32, 40u32]
+    for i in 0u64..8u64 {
+        let _ = seq.clips[0].upsert_note(i, bass_p[i], 0.85, i.to_f64() * 2.0, 1.5)
+    }
+
+    // Seed Clip 1: Track 1 / FM Synth (2) — Dm9 -> Gm9 Rhodes chords + smooth CC1 Mod swell
+    seq.clips[1].active = true
+    seq.clips[1].track_idx = 1u32
+    seq.clips[1].inst_kind = 2u32
+    seq.clips[1].start_beat = 0.0
+    seq.clips[1].len_beats = 16.0
+    let ch1: [u32; 4] = [62u32, 65u32, 69u32, 72u32] // Dm7
+    let ch2: [u32; 4] = [55u32, 58u32, 62u32, 65u32] // Gm7
+    for i in 0u64..4u64 {
+        let _ = seq.clips[1].upsert_note(i, ch1[i], 0.65, 0.0, 7.5)
+        let _ = seq.clips[1].upsert_note(i + 4u64, ch2[i], 0.65, 8.0, 7.5)
+    }
+    let _ = seq.clips[1].upsert_cc(0u64, CC_MOD, 0.0, 0.25)
+    let _ = seq.clips[1].upsert_cc(1u64, CC_MOD, 8.0, 0.85)
+    let _ = seq.clips[1].upsert_cc(2u64, CC_MOD, 16.0, 0.25)
+
+    // Seed Clip 2: Track 2 / Stereo Sampler (3) — syncopated top motif (beats 4..12)
+    seq.clips[2].active = true
+    seq.clips[2].track_idx = 2u32
+    seq.clips[2].inst_kind = 3u32
+    seq.clips[2].start_beat = 4.0
+    seq.clips[2].len_beats = 8.0
+    let mel_p: [u32; 6] = [74u32, 77u32, 81u32, 79u32, 76u32, 74u32]
+    let mel_b: [f64; 6] = [0.0, 1.5, 2.5, 4.0, 5.5, 6.5]
+    for i in 0u64..6u64 {
+        let _ = seq.clips[2].upsert_note(i, mel_p[i], 0.72, mel_b[i], 0.85)
+    }
+
+    seq
+}
+
+pub fn MidiSequencer.upsert_clip(
+    mut s: MidiSequencer,
+    clip_id: u32,
+    track: u32,
+    inst_kind: u32,
+    start_beat: f64,
+    len_beats: f64,
+) -> bool {
+    let id = clip_id.to_u64()
+    if id >= MAX_MIDI_CLIPS {
+        return false
+    }
+    s.clips[id].active = len_beats > 0.05
+    s.clips[id].track_idx = track
+    s.clips[id].inst_kind = inst_kind
+    s.clips[id].start_beat = if start_beat < 0.0 { 0.0 } else { start_beat }
+    s.clips[id].len_beats = if len_beats < 0.25 { 0.25 } else { len_beats }
+    true
+}
+
+/// Non-destructively splits `clip_id` at `split_beat` into two clips sharing the underlying note data.
+/// Returns the new right-hand clip id, or `-1` if invalid or no free slot exists.
+pub fn MidiSequencer.split_clip(mut s: MidiSequencer, clip_id: u32, split_beat: f64) -> i32 {
+    let id = clip_id.to_u64()
+    if id >= MAX_MIDI_CLIPS || !s.clips[id].active {
+        return -1i32
+    }
+    let old_start = s.clips[id].start_beat
+    let old_end = old_start + s.clips[id].len_beats
+    if split_beat <= old_start + 0.125 || split_beat >= old_end - 0.125 {
+        return -1i32
+    }
+
+    // Find first free clip slot
+    let free_id: u64 = MAX_MIDI_CLIPS
+    for i in 0u64..MAX_MIDI_CLIPS {
+        if !s.clips[i].active {
+            free_id = i
+            break
+        }
+    }
+    if free_id >= MAX_MIDI_CLIPS {
+        return -1i32
+    }
+
+    let left_len = split_beat - old_start
+    let right_len = old_end - split_beat
+    let new_off = s.clips[id].offset_beats + left_len
+    let track_idx = s.clips[id].track_idx
+    let inst_kind = s.clips[id].inst_kind
+
+    s.clips[id].len_beats = left_len
+    s.clips[free_id].active = true
+    s.clips[free_id].track_idx = track_idx
+    s.clips[free_id].inst_kind = inst_kind
+    s.clips[free_id].start_beat = split_beat
+    s.clips[free_id].len_beats = right_len
+    s.clips[free_id].offset_beats = new_off
+
+    for n in 0u64..MAX_NOTES_PER_CLIP {
+        s.clips[free_id].notes[n] = s.clips[id].notes[n]
+    }
+    for k in 0u64..MAX_CC_PER_CLIP {
+        s.clips[free_id].ccs[k] = s.clips[id].ccs[k]
+    }
+    free_id.to_i32()
+}
+
+priv fn MidiSequencer.in_record_window(s: MidiSequencer, beat: f64) -> bool {
+    if !s.rec_enabled { return false }
+    if s.punch_enabled {
+        return beat >= s.punch_in_beat && beat < s.punch_out_beat
+    }
+    true
+}
+
+pub fn MidiSequencer.record_note_on(mut s: MidiSequencer, beat: f64, pitch: u32, vel: f64) {
+    if !s.in_record_window(beat) { return }
+    let cid = s.rec_clip_id.to_u64()
+    if cid >= MAX_MIDI_CLIPS || !s.clips[cid].active { return }
+    let rel = (beat - s.clips[cid].start_beat) + s.clips[cid].offset_beats
+    if rel < 0.0 { return }
+    let snapped_p = scale_snap(pitch, s.rec_scale_root, s.rec_scale_id)
+    let slot = s.rec_cursor % MAX_NOTES_PER_CLIP
+    s.rec_cursor += 1u64
+    let _ = s.clips[cid].upsert_note(slot, snapped_p, vel, rel, 0.5)
+}
+
+pub fn MidiSequencer.record_note_off(mut s: MidiSequencer, beat: f64, pitch: u32) {
+    if !s.rec_enabled { return }
+    let cid = s.rec_clip_id.to_u64()
+    if cid >= MAX_MIDI_CLIPS || !s.clips[cid].active { return }
+    let rel = (beat - s.clips[cid].start_beat) + s.clips[cid].offset_beats
+    let snapped_p = scale_snap(pitch, s.rec_scale_root, s.rec_scale_id)
+    // Close the most recently started matching note
+    let k = MAX_NOTES_PER_CLIP
+    while k > 0u64 {
+        k -= 1u64
+        let n = s.clips[cid].notes[k]
+        if n.active && n.pitch == snapped_p && rel > n.start_beat + 0.03125 {
+            s.clips[cid].notes[k].dur_beat = rel - n.start_beat
+            break
+        }
+    }
+}
+
+priv fn MidiSequencer.push_ev(mut s: MidiSequencer, kind: u32, inst_kind: u32, data0: u32, val: f64) {
+    let idx = s.event_count
+    if idx < MAX_MIDI_EVENTS {
+        s.events[idx] = MidiEvent { kind, inst_kind, data0, val }
+        s.event_count = idx + 1u64
+    }
+}
+
+/// Collects all NoteOn, NoteOff, and CC/PitchBend events firing inside `[b0, b1)`.
+/// Strictly zero heap allocations.
+pub fn MidiSequencer.collect_span(mut s: MidiSequencer, b0: f64, b1: f64) -> u64 {
+    s.event_count = 0u64
+    if b1 <= b0 {
+        return 0u64
+    }
+    let eps = 1.0e-7
+    for ci in 0u64..MAX_MIDI_CLIPS {
+        if !s.clips[ci].active { continue }
+        let c_start = s.clips[ci].start_beat
+        let c_end = c_start + s.clips[ci].len_beats
+        if c_end <= b0 || c_start >= b1 { continue }
+
+        let inst = s.clips[ci].inst_kind
+        let off = s.clips[ci].offset_beats
+
+        for ni in 0u64..MAX_NOTES_PER_CLIP {
+            let n = s.clips[ci].notes[ni]
+            if !n.active { continue }
+            let on_b = c_start + (n.start_beat - off)
+            let off_b = on_b + n.dur_beat
+            if on_b >= c_start - eps && on_b < c_end - eps && on_b >= b0 - eps && on_b < b1 - eps {
+                s.push_ev(EV_NOTE_ON, inst, n.pitch, n.vel)
+            }
+            if off_b >= c_start - eps && off_b <= c_end + eps && off_b >= b0 - eps && off_b < b1 - eps {
+                s.push_ev(EV_NOTE_OFF, inst, n.pitch, 0.0)
+            }
+        }
+
+        // Check CC / Pitch-Bend control points
+        for ki in 0u64..MAX_CC_PER_CLIP {
+            let pt = s.clips[ci].ccs[ki]
+            if !pt.active { continue }
+            let pb = c_start + (pt.beat - off)
+            if pb >= c_start - eps && pb < c_end - eps && pb >= b0 - eps && pb < b1 - eps {
+                if pt.cc_kind == CC_MOD {
+                    s.push_ev(EV_CC_MOD, inst, 0u32, pt.value)
+                } else if pt.cc_kind == CC_PITCH_BEND {
+                    s.push_ev(EV_PITCH_BEND, inst, 0u32, pt.value)
+                }
+            }
+        }
+    }
+    s.event_count
+}

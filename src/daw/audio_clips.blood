@@ -1,0 +1,500 @@
+/// Phase-3 Non-Destructive Audio Clips, Equal-Power Crossfade Splits,
+/// and Zero-Allocation Dual-Grain Hann OLA Warp + Pitch Shifting.
+/// Strictly zero heap allocations after `AudioClipBank.new()`.
+namespace flodium.daw
+
+pub const MAX_AUDIO_POOLS: u64 = 4u64
+pub const AUDIO_POOL_FRAMES: u64 = 48000u64
+pub const MAX_AUDIO_CLIPS: u64 = 32u64
+pub const WARP_GRAIN_LEN: f64 = 1024.0
+
+@derive(Copy, Eq)
+pub enum FadeCurve {
+    Linear,
+    EqualPower,
+    SCurve,
+}
+
+pub fn fade_curve_from_u32(v: u32) -> FadeCurve {
+    if v == 0u32 {
+        .Linear
+    } else if v == 2u32 {
+        .SCurve
+    } else {
+        .EqualPower
+    }
+}
+
+@inline(always)
+priv fn eval_fade(t_raw: f64, curve: FadeCurve) -> f64 {
+    let t = std.f64.clamp(t_raw, 0.0, 1.0)
+    match curve {
+        .Linear => t,
+        .EqualPower => flodium.dsp.fast_sin_turns(t * 0.25),
+        .SCurve => t * t * (3.0 - 2.0 * t),
+    }
+}
+
+pub struct AudioPool {
+    pub pcm_l: Vec<f32>
+    pub pcm_r: Vec<f32>
+    pub len: u64
+}
+
+pub fn AudioPool.empty() -> AudioPool {
+    AudioPool {
+        pcm_l: Vec.filled<f32>(AUDIO_POOL_FRAMES, 0.0f32)
+        pcm_r: Vec.filled<f32>(AUDIO_POOL_FRAMES, 0.0f32)
+        len: 0u64
+    }
+}
+
+@inline(always)
+priv fn wrap_index(idx: i64, len: u64) -> u64 {
+    let n = len.to_i64()
+    let m = idx % n
+    let w = if m < 0i64 { m + n } else { m }
+    w.to_u64()
+}
+
+@inline(always)
+priv fn read_pool_hermite(pool: AudioPool, pos: f64) -> simd<f64, 2> {
+    let len = pool.len
+    if len < 4u64 {
+        return std.simd.f64x2.splat(0.0)
+    }
+    let len_f = len.to_f64()
+    let wrapped = pos - std.f64.floor(pos / len_f) * len_f
+    let i1_f = std.f64.floor(wrapped)
+    let frac = wrapped - i1_f
+    let i1 = i1_f.to_i64()
+    let u0 = wrap_index(i1 - 1i64, len)
+    let u1 = wrap_index(i1, len)
+    let u2 = wrap_index(i1 + 1i64, len)
+    let u3 = wrap_index(i1 + 2i64, len)
+    let l = flodium.dsp.hermite4(
+        pool.pcm_l[u0].to_f64(),
+        pool.pcm_l[u1].to_f64(),
+        pool.pcm_l[u2].to_f64(),
+        pool.pcm_l[u3].to_f64(),
+        frac,
+    )
+    let r = flodium.dsp.hermite4(
+        pool.pcm_r[u0].to_f64(),
+        pool.pcm_r[u1].to_f64(),
+        pool.pcm_r[u2].to_f64(),
+        pool.pcm_r[u3].to_f64(),
+        frac,
+    )
+    std.simd.f64x2.from_array([l, r])
+}
+
+pub struct AudioClip {
+    pub active: bool
+    pub id: u32
+    pub track_idx: u32
+    pub pool_id: u32
+    pub start_beat: f64
+    pub len_beats: f64
+    pub source_offset_sec: f64
+    pub fade_in_beats: f64
+    pub fade_out_beats: f64
+    pub fade_curve: FadeCurve
+    pub gain: f64
+    pub warp_enabled: bool
+    pub warp_ratio: f64
+    pub pitch_semi: f64
+}
+
+pub fn AudioClip.empty(id: u32) -> AudioClip {
+    AudioClip {
+        active: false
+        id
+        track_idx: 3u32
+        pool_id: 0u32
+        start_beat: 0.0
+        len_beats: 4.0
+        source_offset_sec: 0.0
+        fade_in_beats: 0.0
+        fade_out_beats: 0.0
+        fade_curve: .EqualPower
+        gain: 0.85
+        warp_enabled: true
+        warp_ratio: 1.0
+        pitch_semi: 0.0
+    }
+}
+
+pub struct AudioClipBank {
+    pub sample_rate: f64
+    pub pools: Vec<AudioPool>
+    pub clips: Vec<AudioClip>
+}
+
+/// Synthesizes 4 rich stereo studio stem loops (48,000 frames each = 1.0 s @ 48 kHz):
+///   0: Studio Drum Groove  1: Analog Bass Riff  2: Mint Pad Texture  3: Percussion Top Loop
+@overflow(wrap)
+priv fn seed_studio_pool(mut pool: AudioPool, kind: u64, sr: f64) {
+    let n = AUDIO_POOL_FRAMES
+    pool.len = n
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (kind * 0xBF58_476D_1CE4_E5B9u64)
+    let dur = n.to_f64() / sr
+    for i in 0u64..n {
+        let t = i.to_f64() / sr
+        let l: f64 = 0.0
+        let r: f64 = 0.0
+        if kind == 0u64 {
+            // Pool 0: Studio Drum Groove (2-beat loop: kick on 0/0.5, clap on 0.5, 16th hats)
+            let b_t = std.f64.fract(t * 2.0) * 0.5
+            let kick_env = std.f64.exp(-b_t * 26.0)
+            let kick_f = 52.0 + 165.0 * std.f64.exp(-b_t * 42.0)
+            let kick = flodium.dsp.soft_clip(flodium.dsp.fast_sin_turns(kick_f * b_t) * 1.4) * kick_env * 0.65
+
+            let sn_t = t - 0.5
+            rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+            let nz = ((rng >> 40u64).to_f64() / 8388608.0) - 1.0
+            let sn = if sn_t >= 0.0 {
+                let se = std.f64.exp(-sn_t * 34.0)
+                let body = flodium.dsp.fast_sin_turns(195.0 * sn_t) * std.f64.exp(-sn_t * 28.0) * 0.35
+                (nz * 0.55 + body) * se
+            } else {
+                0.0
+            }
+
+            let h_t = std.f64.fract(t * 8.0) * 0.125
+            let hat = nz * std.f64.exp(-h_t * 68.0) * 0.16
+            l = kick + sn * 0.92 + hat * 0.85
+            r = kick + sn * 1.05 + hat * 1.15
+        } else if kind == 1u64 {
+            // Pool 1: Analog Bass Riff (D2 -> F2 -> G2 -> A2)
+            let step = (std.f64.floor(t * 4.0)).to_u64() % 4u64
+            let f0 = if step == 0u64 { 73.416 } else if step == 1u64 { 87.307 } else if step == 2u64 { 97.999 } else { 110.0 }
+            let st_t = std.f64.fract(t * 4.0) * 0.25
+            let env = std.f64.exp(-st_t * 7.5)
+            let ph_l = std.f64.fract(t * f0)
+            let ph_r = std.f64.fract(t * (f0 * 1.003))
+            let sub = flodium.dsp.fast_sin_turns(t * f0 * 0.5) * 0.38
+            let saw_l = (2.0 * ph_l - 1.0) * 0.42 + sub
+            let saw_r = (2.0 * ph_r - 1.0) * 0.42 + sub
+            l = flodium.dsp.soft_clip(saw_l * 1.2) * env * 0.72
+            r = flodium.dsp.soft_clip(saw_r * 1.2) * env * 0.72
+        } else if kind == 2u64 {
+            // Pool 2: Mint Pad Texture (Lush stereo Dm9 chord with gentle swell)
+            let freqs: [f64; 4] = [146.832, 174.614, 220.0, 261.626]
+            let acc_l: f64 = 0.0
+            let acc_r: f64 = 0.0
+            for k in 0u64..4u64 {
+                let det = 0.25 + k.to_f64() * 0.12
+                acc_l += flodium.dsp.fast_sin_turns(t * (freqs[k] - det)) * 0.22
+                acc_r += flodium.dsp.fast_sin_turns(t * (freqs[k] + det)) * 0.22
+                acc_l += flodium.dsp.fast_sin_turns(t * (freqs[k] * 2.002)) * 0.06
+                acc_r += flodium.dsp.fast_sin_turns(t * (freqs[k] * 1.998)) * 0.06
+            }
+            let swell = 0.45 + 0.55 * flodium.dsp.fast_sin_turns(t / dur)
+            let amp = std.f64.clamp(swell, 0.25, 1.0)
+            l = acc_l * amp
+            r = acc_r * amp
+        } else {
+            // Pool 3: Percussion Top Loop (syncopated shakers + rimshot)
+            rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+            let nz = ((rng >> 40u64).to_f64() / 8388608.0) - 1.0
+            let sh_t = std.f64.fract(t * 12.0) * 0.083333
+            let sh = nz * std.f64.exp(-sh_t * 58.0) * 0.24
+            let rim_t = std.f64.fract(t * 3.0) * 0.333333
+            let rim = (flodium.dsp.fast_sin_turns(880.0 * rim_t) * 0.35 + nz * 0.25) * std.f64.exp(-rim_t * 72.0)
+            let pan = 0.5 + 0.35 * flodium.dsp.fast_sin_turns(t * 2.0)
+            l = (sh * (1.0 - pan) + rim * 0.7) * 0.9
+            r = (sh * pan + rim * 0.85) * 0.9
+        }
+        // Short 64-sample cosine-like edge fade for seamless loop wrap
+        let edge_in = if i < 64u64 { i.to_f64() / 64.0 } else { 1.0 }
+        let rem = n - 1u64 - i
+        let edge_out = if rem < 64u64 { rem.to_f64() / 64.0 } else { 1.0 }
+        let win = if edge_in < edge_out { edge_in } else { edge_out }
+        pool.pcm_l[i] = (l * win).to_f32()
+        pool.pcm_r[i] = (r * win).to_f32()
+    }
+}
+
+pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let pools = Vec.with_capacity<AudioPool>(MAX_AUDIO_POOLS)
+    for p in 0u64..MAX_AUDIO_POOLS {
+        let pool = AudioPool.empty()
+        seed_studio_pool(mut pool, p, sr)
+        pools.push(pool)
+    }
+    let clips = Vec.with_capacity<AudioClip>(MAX_AUDIO_CLIPS)
+    for i in 0u64..MAX_AUDIO_CLIPS {
+        clips.push(AudioClip.empty(i.to_u32()))
+    }
+    let bank = AudioClipBank { sample_rate: sr, pools, clips }
+
+    // Seed 2 default audio clips on Track 3: Drum Groove (0..8) and Mint Pad Texture (8..16)
+    bank.clips[0] = AudioClip {
+        active: true
+        id: 0u32
+        track_idx: 3u32
+        pool_id: 0u32
+        start_beat: 0.0
+        len_beats: 8.0
+        source_offset_sec: 0.0
+        fade_in_beats: 0.25
+        fade_out_beats: 0.25
+        fade_curve: .EqualPower
+        gain: 0.85
+        warp_enabled: true
+        warp_ratio: 1.0
+        pitch_semi: 0.0
+    }
+    bank.clips[1] = AudioClip {
+        active: true
+        id: 1u32
+        track_idx: 3u32
+        pool_id: 2u32
+        start_beat: 8.0
+        len_beats: 8.0
+        source_offset_sec: 0.0
+        fade_in_beats: 0.25
+        fade_out_beats: 0.25
+        fade_curve: .EqualPower
+        gain: 0.78
+        warp_enabled: true
+        warp_ratio: 1.0
+        pitch_semi: 0.0
+    }
+    bank
+}
+
+pub fn AudioClipBank.load_pool_pcm(mut bank: AudioClipBank, pool_id: u32, src_l: [f32], src_r: [f32]) -> bool {
+    let pid = pool_id.to_u64()
+    if pid >= MAX_AUDIO_POOLS {
+        return false
+    }
+    let min_in = if src_l.len() < src_r.len() { src_l.len() } else { src_r.len() }
+    let n = if min_in > AUDIO_POOL_FRAMES { AUDIO_POOL_FRAMES } else { min_in }
+    if n < 4u64 {
+        return false
+    }
+    for i in 0u64..n {
+        bank.pools[pid].pcm_l[i] = src_l[i]
+        bank.pools[pid].pcm_r[i] = src_r[i]
+    }
+    bank.pools[pid].len = n
+    true
+}
+
+pub fn AudioClipBank.upsert_clip(
+    mut bank: AudioClipBank,
+    clip_id: u32,
+    track_idx: u32,
+    pool_id: u32,
+    start_beat: f64,
+    len_beats: f64,
+    source_offset_sec: f64,
+    fade_in_beats: f64,
+    fade_out_beats: f64,
+    fade_curve_u32: u32,
+    gain: f64,
+    warp_enabled: bool,
+    warp_ratio: f64,
+    pitch_semi: f64,
+) -> bool {
+    let cid = clip_id.to_u64()
+    if cid >= MAX_AUDIO_CLIPS {
+        return false
+    }
+    let pid = if pool_id.to_u64() >= MAX_AUDIO_POOLS { 0u32 } else { pool_id }
+    bank.clips[cid] = AudioClip {
+        active: len_beats > 0.05
+        id: clip_id
+        track_idx
+        pool_id: pid
+        start_beat: if start_beat < 0.0 { 0.0 } else { start_beat }
+        len_beats: if len_beats < 0.25 { 0.25 } else { len_beats }
+        source_offset_sec: if source_offset_sec < 0.0 { 0.0 } else { source_offset_sec }
+        fade_in_beats: std.f64.clamp(fade_in_beats, 0.0, 8.0)
+        fade_out_beats: std.f64.clamp(fade_out_beats, 0.0, 8.0)
+        fade_curve: fade_curve_from_u32(fade_curve_u32)
+        gain: std.f64.clamp(gain, 0.0, 2.0)
+        warp_enabled
+        warp_ratio: std.f64.clamp(warp_ratio, 0.5, 2.0)
+        pitch_semi: std.f64.clamp(pitch_semi, -12.0, 12.0)
+    }
+    true
+}
+
+/// Non-destructively splits `clip_id` at `split_beat` with an equal-power crossfade overlap.
+/// Returns the new right-hand clip id, or `-1` on invalid split / full bank.
+pub fn AudioClipBank.split_clip(
+    mut bank: AudioClipBank,
+    clip_id: u32,
+    split_beat: f64,
+    xfade_beats: f64,
+    sec_per_beat: f64,
+) -> i32 {
+    let cid = clip_id.to_u64()
+    if cid >= MAX_AUDIO_CLIPS || !bank.clips[cid].active {
+        return -1i32
+    }
+    let old_start = bank.clips[cid].start_beat
+    let old_end = old_start + bank.clips[cid].len_beats
+    if split_beat <= old_start + 0.125 || split_beat >= old_end - 0.125 {
+        return -1i32
+    }
+    let free_id: u64 = MAX_AUDIO_CLIPS
+    for i in 0u64..MAX_AUDIO_CLIPS {
+        if !bank.clips[i].active {
+            free_id = i
+            break
+        }
+    }
+    if free_id >= MAX_AUDIO_CLIPS {
+        return -1i32
+    }
+
+    let max_xf = std.f64.min(split_beat - old_start, old_end - split_beat) * 1.5
+    let xf = std.f64.clamp(xfade_beats, 0.0, std.f64.min(1.0, max_xf))
+    let half = xf * 0.5
+    let left_end = std.f64.min(old_end, split_beat + half)
+    let right_start = std.f64.max(old_start, split_beat - half)
+    let rate = if bank.clips[cid].warp_enabled { bank.clips[cid].warp_ratio } else { 1.0 }
+    let old_off = bank.clips[cid].source_offset_sec
+    let new_off = old_off + (right_start - old_start) * sec_per_beat * rate
+
+    let track_idx = bank.clips[cid].track_idx
+    let pool_id = bank.clips[cid].pool_id
+    let old_fade_out = bank.clips[cid].fade_out_beats
+    let old_curve = bank.clips[cid].fade_curve
+    let gain = bank.clips[cid].gain
+    let warp_en = bank.clips[cid].warp_enabled
+    let warp_r = bank.clips[cid].warp_ratio
+    let pitch = bank.clips[cid].pitch_semi
+
+    bank.clips[cid].len_beats = left_end - old_start
+    if xf > 0.001 {
+        bank.clips[cid].fade_out_beats = xf
+        bank.clips[cid].fade_curve = .EqualPower
+    }
+
+    bank.clips[free_id] = AudioClip {
+        active: true
+        id: free_id.to_u32()
+        track_idx
+        pool_id
+        start_beat: right_start
+        len_beats: old_end - right_start
+        source_offset_sec: if new_off < 0.0 { 0.0 } else { new_off }
+        fade_in_beats: if xf > 0.001 { xf } else { 0.0 }
+        fade_out_beats: old_fade_out
+        fade_curve: if xf > 0.001 { .EqualPower } else { old_curve }
+        gain
+        warp_enabled: warp_en
+        warp_ratio: warp_r
+        pitch_semi: pitch
+    }
+    free_id.to_i32()
+}
+
+/// Renders all active audio clips belonging to `track_idx` across `[start_sample, start_sample + out.len())`.
+/// Uses 4-point Catmull-Rom interpolation and dual-grain constant-power Hann OLA warp when enabled.
+/// Strictly zero heap allocations and zero buffer copies.
+pub fn AudioClipBank.render_track(
+    bank: AudioClipBank,
+    track_idx: u32,
+    start_sample: u64,
+    spb: f64,
+    mut out: [simd<f64, 2>],
+) {
+    let frames = out.len()
+    let z = std.simd.f64x2.splat(0.0)
+    for i in 0u64..frames {
+        out[i] = z
+    }
+    if frames == 0u64 || spb <= 1.0 {
+        return
+    }
+    let sr = bank.sample_rate
+    let b0 = start_sample.to_f64() / spb
+    let b1 = (start_sample + frames).to_f64() / spb
+    let inv_spb = 1.0 / spb
+    let inv_grain = 1.0 / WARP_GRAIN_LEN
+
+    for ci in 0u64..MAX_AUDIO_CLIPS {
+        if !bank.clips[ci].active || bank.clips[ci].track_idx != track_idx {
+            continue
+        }
+        let c_start = bank.clips[ci].start_beat
+        let c_len = bank.clips[ci].len_beats
+        let c_end = c_start + c_len
+        if c_end <= b0 || c_start >= b1 {
+            continue
+        }
+        let pid = bank.clips[ci].pool_id.to_u64()
+        if pid >= MAX_AUDIO_POOLS || bank.pools[pid].len < 4u64 {
+            continue
+        }
+
+        let base_off = bank.clips[ci].source_offset_sec * sr
+        let fade_in = bank.clips[ci].fade_in_beats
+        let fade_out = bank.clips[ci].fade_out_beats
+        let curve = bank.clips[ci].fade_curve
+        let clip_gain = bank.clips[ci].gain
+        let warp_on = bank.clips[ci].warp_enabled
+        let warp_ratio = bank.clips[ci].warp_ratio
+        let pitch_semi = bank.clips[ci].pitch_semi
+        let pitch_rate = if std.f64.abs(pitch_semi) < 1.0e-4 { 1.0 } else { flodium.dsp.fast_exp2(pitch_semi / 12.0) }
+        let start_s_f = c_start * spb
+
+        for i in 0u64..frames {
+            let abs_s = (start_sample + i).to_f64()
+            let cur_b = abs_s * inv_spb
+            if cur_b < c_start || cur_b >= c_end {
+                continue
+            }
+            let local_b = cur_b - c_start
+            let rem_b = c_end - cur_b
+            let g_in = if fade_in > 1.0e-5 && local_b < fade_in {
+                eval_fade(local_b / fade_in, curve)
+            } else {
+                1.0
+            }
+            let g_out = if fade_out > 1.0e-5 && rem_b < fade_out {
+                eval_fade(rem_b / fade_out, curve)
+            } else {
+                1.0
+            }
+            let env = clip_gain * g_in * g_out
+            let local_s = abs_s - start_s_f
+
+            let smp = if warp_on {
+                let u_a = local_s * inv_grain
+                let g_idx_a = std.f64.floor(u_a)
+                let p_a = u_a - g_idx_a
+                let off_a = (p_a - 0.5) * WARP_GRAIN_LEN
+                let anchor_a = (g_idx_a + 0.5) * WARP_GRAIN_LEN * warp_ratio
+                let src_a = base_off + anchor_a + off_a * pitch_rate
+
+                let u_b = (local_s + 0.5 * WARP_GRAIN_LEN) * inv_grain
+                let g_idx_b = std.f64.floor(u_b)
+                let p_b = u_b - g_idx_b
+                let off_b = (p_b - 0.5) * WARP_GRAIN_LEN
+                let anchor_b = g_idx_b * WARP_GRAIN_LEN * warp_ratio
+                let src_b = base_off + anchor_b + off_b * pitch_rate
+
+                let sw = flodium.dsp.fast_sin_turns(p_a * 0.5)
+                let w_a = sw * sw
+                let w_b = 1.0 - w_a
+                let sa = read_pool_hermite(bank.pools[pid], src_a)
+                let sb = read_pool_hermite(bank.pools[pid], src_b)
+                std.simd.f64x2.add(
+                    std.simd.f64x2.mul(sa, std.simd.f64x2.splat(w_a)),
+                    std.simd.f64x2.mul(sb, std.simd.f64x2.splat(w_b)),
+                )
+            } else {
+                read_pool_hermite(bank.pools[pid], base_off + local_s * pitch_rate)
+            }
+            out[i] = std.simd.f64x2.add(out[i], std.simd.f64x2.mul(smp, std.simd.f64x2.splat(env)))
+        }
+    }
+}

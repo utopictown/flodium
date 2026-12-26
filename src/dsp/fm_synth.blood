@@ -68,6 +68,7 @@ pub struct FmSynth {
     pub amp_a: f64
     pub amp_s: f64
     pub amp_r: f64
+    pub pitch_bend_semi: f64
     pub gain: f64
     pub voices: Vec<FmVoice>
 }
@@ -92,6 +93,7 @@ pub fn FmSynth.new(sample_rate: f64) -> FmSynth {
         amp_a: 0.004
         amp_s: 0.0
         amp_r: 0.45
+        pitch_bend_semi: 0.0
         gain: 0.30
         voices
     }
@@ -195,6 +197,7 @@ pub fn FmSynth.process_block(mut s: FmSynth, mut out: [simd<f64, 2>]) {
 
     let sr = s.sample_rate
     let inv_sr = s.inv_sr
+    let bend_mult = if std.f64.abs(s.pitch_bend_semi) < 1.0e-6 { 1.0 } else { std.f64.pow(2.0, s.pitch_bend_semi / 12.0) }
     let algo = s.algo
     let mod_idx = s.mod_index
     let fb_amt = s.feedback * 0.25
@@ -204,7 +207,7 @@ pub fn FmSynth.process_block(mut s: FmSynth, mut out: [simd<f64, 2>]) {
         if !s.voices[v_idx].active {
             continue
         }
-        let base_dt = s.voices[v_idx].freq * inv_sr
+        let base_dt = s.voices[v_idx].freq * inv_sr * bend_mult
         let dt0 = base_dt * s.ratio[0]
         let dt1 = base_dt * s.ratio[1]
         let dt2 = base_dt * s.ratio[2]

@@ -42,6 +42,18 @@ export const CMD_SET_TRACK_COMP = 22;
 export const CMD_SET_INST_PRESET = 23;
 export const CMD_SET_INST_PARAM = 24;
 export const CMD_SET_CONV_PRESET = 25;
+// Phase-3 Commands
+export const CMD_SET_SEQ_ENABLED = 26;
+export const CMD_SET_RECORD_PUNCH = 27;
+export const CMD_MIDI_CLIP_UPSERT = 28;
+export const CMD_MIDI_CLIP_SPLIT = 29;
+export const CMD_MIDI_NOTE_UPSERT = 30;
+export const CMD_MIDI_NOTE_DELETE = 31;
+export const CMD_MIDI_CC_UPSERT = 32;
+export const CMD_MIDI_CLIP_QUANTIZE = 33;
+export const CMD_MIDI_CLIP_SCALE_LOCK = 34;
+export const CMD_AUDIO_CLIP_UPSERT = 35;
+export const CMD_AUDIO_CLIP_SPLIT = 36;
 
 export const FLAG_EQ = 1;
 export const FLAG_COMP = 2;
@@ -54,6 +66,7 @@ export const SRC_POLYBLEP = 0;
 export const SRC_VA_SYNTH = 1;
 export const SRC_FM_SYNTH = 2;
 export const SRC_SAMPLER = 3;
+export const SRC_AUDIO_CLIP = 4;
 
 export const BUS_MASTER = 8;
 export const BUS_RETURN_REVERB = 4;

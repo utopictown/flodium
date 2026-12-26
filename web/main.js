@@ -2,6 +2,7 @@ import {
   createSharedMemory,
   pushCommand,
   pushCommandRaw,
+  pushCommand8,
   readTelemetrySnapshot,
   floatToBits,
   CMD_SET_PLAYING,
@@ -21,12 +22,19 @@ import {
   CMD_SET_TRACK_ROUTING,
   CMD_SET_TRACK_SEND,
   CMD_SET_BUS_PARAMS,
+  CMD_SET_SEQ_ENABLED,
+  CMD_SET_RECORD_PUNCH,
   FLAG_EQ,
   FLAG_COMP,
   FLAG_REVERB,
   FLAG_LIMITER,
   FLAG_ALL,
   FLAG_CONVOLVER,
+  SRC_POLYBLEP,
+  SRC_VA_SYNTH,
+  SRC_FM_SYNTH,
+  SRC_SAMPLER,
+  SRC_AUDIO_CLIP,
   BUS_MASTER,
   BUS_RETURN_REVERB,
   BUS_RETURN_PARALLEL,
@@ -36,6 +44,8 @@ import {
 } from './shared_ring.js';
 import { FlodiumGpuRenderer } from './gpu_renderer.js';
 import { DeviceRackController } from './device_rack.js';
+import { ArrangementController } from './arrangement.js';
+import { PianoRollController } from './piano_roll.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -56,7 +66,14 @@ let bpm = 124;
 let loopEnabled = true;
 let metroEnabled = false;
 let autoEnabled = false;
+let seqEnabled = false;
+let recEnabled = false;
+let punchEnabled = false;
+const punchInBeat = 4.0;
+const punchOutBeat = 12.0;
 let deviceRack = null;
+let arrangement = null;
+let pianoRoll = null;
 
 const BUS_NAMES = [
   'Bus 1 · Drums',
@@ -145,6 +162,14 @@ function sendBusParams(bs) {
   pushCommandRaw(sabI32, CMD_SET_BUS_PARAMS, packed, floatToBits(bs.gain), bs.latency | 0);
 }
 
+function sendRecordPunch() {
+  if (!sabI32) return;
+  const bits = (recEnabled ? 1 : 0) | (punchEnabled ? 2 : 0);
+  const sel = arrangement ? arrangement.getSelectedClip() : null;
+  const clipId = sel && sel.kind === 'midi' ? sel.engineId : 0;
+  pushCommand8(sabI32, CMD_SET_RECORD_PUNCH, bits, floatToBits(punchInBeat), floatToBits(punchOutBeat), clipId);
+}
+
 function syncAllStateToWorklet() {
   if (!sabI32) return;
   pushCommand(sabI32, CMD_SET_BPM, 0, bpm);
@@ -153,6 +178,8 @@ function syncAllStateToWorklet() {
   pushCommand(sabI32, CMD_SET_AUTO_ENABLED, autoEnabled ? 1 : 0);
   pushCommand(sabI32, CMD_SET_TRACKS, activeTracks);
   pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
+  pushCommand(sabI32, CMD_SET_SEQ_ENABLED, seqEnabled ? 1 : 0);
+  sendRecordPunch();
   for (const st of trackStates) {
     pushCommand(sabI32, CMD_SET_TRACK_GAIN, st.idx, st.gain);
     pushCommand(sabI32, CMD_SET_TRACK_PAN, st.idx, st.pan);
@@ -166,6 +193,7 @@ function syncAllStateToWorklet() {
     sendBusParams(bs);
   }
   if (deviceRack) deviceRack.syncAllToWorklet();
+  if (arrangement) arrangement.syncAllToWorklet();
 }
 
 async function initAudioGraph() {
@@ -374,10 +402,16 @@ function buildMixerConsole() {
 
 function setupPointerControls() {
   let dragging = false;
+  let clipDragging = false;
   let lastX = 0;
   let lastY = 0;
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (arrangement && arrangement.handlePointerDown(e)) {
+      clipDragging = true;
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
     dragging = true;
     lastX = e.clientX;
     lastY = e.clientY;
@@ -385,6 +419,10 @@ function setupPointerControls() {
   });
 
   canvas.addEventListener('pointermove', (e) => {
+    if (clipDragging && arrangement) {
+      arrangement.handlePointerMove(e);
+      return;
+    }
     if (!dragging) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
@@ -395,6 +433,10 @@ function setupPointerControls() {
   });
 
   canvas.addEventListener('pointerup', (e) => {
+    if (clipDragging && arrangement) {
+      arrangement.handlePointerUp();
+      clipDragging = false;
+    }
     dragging = false;
     if (canvas.hasPointerCapture(e.pointerId)) {
       canvas.releasePointerCapture(e.pointerId);
@@ -446,6 +488,52 @@ function setupUiControls() {
     if (sabI32) pushCommand(sabI32, CMD_SEEK, 0);
   });
 
+  $('tog-seq').addEventListener('click', (e) => {
+    seqEnabled = !seqEnabled;
+    e.target.classList.toggle('active', seqEnabled);
+    if (sabI32) pushCommand(sabI32, CMD_SET_SEQ_ENABLED, seqEnabled ? 1 : 0);
+    if (deviceRack) {
+      const nextSources = seqEnabled
+        ? [SRC_VA_SYNTH, SRC_FM_SYNTH, SRC_SAMPLER, SRC_AUDIO_CLIP]
+        : [SRC_POLYBLEP, SRC_POLYBLEP, SRC_POLYBLEP, SRC_POLYBLEP];
+      for (let t = 0; t < 4; t++) {
+        deviceRack.sourceKinds[t] = nextSources[t];
+        deviceRack.syncTrackToWorklet(t);
+      }
+      deviceRack.render();
+    }
+  });
+
+  $('tog-rec').addEventListener('click', (e) => {
+    recEnabled = !recEnabled;
+    e.target.classList.toggle('active', recEnabled);
+    sendRecordPunch();
+    if (arrangement) arrangement.syncOverlay();
+  });
+
+  $('tog-punch').addEventListener('click', (e) => {
+    punchEnabled = !punchEnabled;
+    e.target.classList.toggle('active', punchEnabled);
+    sendRecordPunch();
+    if (arrangement) arrangement.syncOverlay();
+  });
+
+  const doSplit = () => {
+    if (arrangement) {
+      arrangement.splitSelectedClip();
+      if (pianoRoll) pianoRoll.refreshClipOptions();
+    }
+  };
+  $('btn-split').addEventListener('click', doSplit);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (e.code === 'KeyS' && e.shiftKey) {
+      e.preventDefault();
+      doSplit();
+    }
+  });
+
   $('btn-reset').addEventListener('click', () => {
     if (sabI32) pushCommand(sabI32, CMD_RESET_STATS);
   });
@@ -460,6 +548,7 @@ function setupUiControls() {
     loopEnabled = !loopEnabled;
     e.target.classList.toggle('active', loopEnabled);
     if (sabI32) pushCommand(sabI32, CMD_SET_LOOP, loopEnabled ? 1 : 0, 0, 16);
+    if (arrangement) arrangement.syncOverlay();
   });
 
   $('tog-metro').addEventListener('click', (e) => {
@@ -491,12 +580,21 @@ function setupUiControls() {
     btn.addEventListener('click', () => {
       dspFlags ^= bit;
       btn.classList.toggle('active', (dspFlags & bit) !== 0);
+      if (bit === FLAG_CONVOLVER && deviceRack) {
+        const devTog = deviceRack.root.querySelector('[data-conv-tog]');
+        if (devTog) {
+          const on = (dspFlags & bit) !== 0;
+          devTog.classList.toggle('active', on);
+          devTog.textContent = on ? 'ON' : 'OFF';
+        }
+      }
       if (sabI32) pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
     });
   };
   bindFlag('tog-eq', FLAG_EQ);
   bindFlag('tog-comp', FLAG_COMP);
   bindFlag('tog-rev', FLAG_REVERB);
+  bindFlag('tog-conv', FLAG_CONVOLVER);
   bindFlag('tog-lim', FLAG_LIMITER);
 
   $('sl-prims').addEventListener('input', (e) => {
@@ -506,13 +604,17 @@ function setupUiControls() {
   });
 
   // Collapsible Ableton/Bitwig Bottom Dock Tabs
+  const tabs = ['tab-pianoroll', 'tab-devices', 'tab-mixer', 'tab-perf'];
+  const panes = ['pane-pianoroll', 'pane-devices', 'pane-mixer', 'pane-perf'];
   const activateTab = (tabId, paneId) => {
-    for (const id of ['tab-mixer', 'tab-perf']) $(id).classList.toggle('active', id === tabId);
-    for (const id of ['pane-mixer', 'pane-perf']) $(id).classList.toggle('active', id === paneId);
+    for (const id of tabs) $(id).classList.toggle('active', id === tabId);
+    for (const id of panes) $(id).classList.toggle('active', id === paneId);
     $('app-root').classList.remove('dock-collapsed');
     $('btn-collapse-dock').textContent = 'Hide Dock';
     setTimeout(() => renderer.resize(), 0);
   };
+  $('tab-pianoroll').addEventListener('click', () => activateTab('tab-pianoroll', 'pane-pianoroll'));
+  $('tab-devices').addEventListener('click', () => activateTab('tab-devices', 'pane-devices'));
   $('tab-mixer').addEventListener('click', () => activateTab('tab-mixer', 'pane-mixer'));
   $('tab-perf').addEventListener('click', () => activateTab('tab-perf', 'pane-perf'));
 
@@ -622,6 +724,9 @@ function frameLoop(now) {
   const tDraw0 = performance.now();
   renderer.render(telSnap, activeTracks, sampleNorm);
   if (deviceRack) deviceRack.drawVisuals(telSnap);
+  if (pianoRoll && $('pane-pianoroll').classList.contains('active')) {
+    pianoRoll.draw(isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats);
+  }
   const drawMs = performance.now() - tDraw0;
 
   if (now - lastHudTime >= 100) {
@@ -652,6 +757,41 @@ async function boot() {
         $('tog-conv').classList.toggle('active', (dspFlags & bit) !== 0);
       }
       if (sabI32) pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
+    },
+  });
+
+  arrangement = new ArrangementController(canvas, $('clip-inspector'), renderer, {
+    getSabI32: () => sabI32,
+    getAudioCtx: () => audioCtx,
+    getWorkletNode: () => workletNode,
+    getBpm: () => bpm,
+    getPlayheadBeat: () => (isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats),
+    getPunchState: () => ({
+      loopEnabled,
+      loopStart: 0,
+      loopEnd: 16,
+      punchEnabled,
+      punchIn: punchInBeat,
+      punchOut: punchOutBeat,
+      recEnabled,
+    }),
+    onSelectMidiClip: (clip) => {
+      if (pianoRoll) pianoRoll.setActiveClip(clip);
+    },
+    onClipsChanged: (_clips, selClip) => {
+      if (pianoRoll) {
+        pianoRoll.refreshClipOptions();
+        if (selClip && selClip.kind === 'midi') pianoRoll.setActiveClip(selClip);
+        else pianoRoll.draw(isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats);
+      }
+    },
+  });
+
+  pianoRoll = new PianoRollController($('piano-roll'), {
+    getSabI32: () => sabI32,
+    getMidiClips: () => (arrangement ? arrangement.getMidiClips() : []),
+    onClipsChanged: () => {
+      if (arrangement) arrangement.syncOverlay();
     },
   });
 

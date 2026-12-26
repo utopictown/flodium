@@ -369,3 +369,146 @@ test "phase2 live audition while stopped and spectrum fft bins" {
     assert max_bin_db > -60.0f32
 }
 
+// ── Phase-3 Arrangement, MIDI Sequencer, Audio Clips & Warp Tests ──
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_audio_clip_hot(
+    bank: flodium.daw.AudioClipBank,
+    track_idx: u32,
+    start_sample: u64,
+    spb: f64,
+    mut out: [simd<f64, 2>],
+) {
+    bank.render_track(track_idx, start_sample, spb, mut out)
+}
+
+test "phase3 midi scale_snap quantize swing and non-destructive split" {
+    // D Dorian (root=2, scale=3): D E F G A B C -> D=38, E=40, F=41, G=43, A=45, B=47, C=48
+    // Eb=39 (1 semi above D, 1 below E) ties round down -> 38
+    assert flodium.daw.scale_snap(39u32, 2u32, 3u32) == 38u32
+    // C#=37 -> snaps to C=36 or D=38 (tie rounds down -> 36)
+    assert flodium.daw.scale_snap(37u32, 2u32, 3u32) == 36u32
+    // F#=42 -> snaps to F=41
+    assert flodium.daw.scale_snap(42u32, 2u32, 3u32) == 41u32
+    // Already in scale (B=47 in D Dorian)
+    assert flodium.daw.scale_snap(47u32, 2u32, 3u32) == 47u32
+
+    let clip = flodium.daw.MidiClip.empty(0u32)
+    assert clip.upsert_note(0u64, 60u32, 0.8, 0.03, 0.4)
+    assert clip.upsert_note(1u64, 61u32, 0.8, 0.27, 0.4)
+    // Quantize to 1/16 (0.25) with 50% swing, 100% strength
+    clip.quantize_swing(0.25, 0.5, 1.0)
+    assert std.f64.abs(clip.notes[0].start_beat - 0.0) < 1.0e-6
+    let expected_odd = 0.25 + 0.5 * 0.33 * 0.25
+    assert std.f64.abs(clip.notes[1].start_beat - expected_odd) < 1.0e-6
+
+    let seq = flodium.daw.MidiSequencer.new()
+    assert seq.clips[0].active && seq.clips[1].active && seq.clips[2].active
+    let right_id = seq.split_clip(0u32, 8.0)
+    assert right_id >= 3i32
+    assert std.f64.abs(seq.clips[0].len_beats - 8.0) < 1.0e-9
+    let rid = right_id.to_u64()
+    assert std.f64.abs(seq.clips[rid].start_beat - 8.0) < 1.0e-9
+    assert std.f64.abs(seq.clips[rid].len_beats - 8.0) < 1.0e-9
+    assert std.f64.abs(seq.clips[rid].offset_beats - 8.0) < 1.0e-9
+}
+
+test "phase3 sample-accurate midi sequencer dispatch and punch recording" {
+    let seq = flodium.daw.MidiSequencer.new()
+    // Clip 0 starts at beat 0 with NoteOn pitch 38, Clip 1 starts at beat 0 with Dm7 (4 notes) + CC1 Mod
+    let ev_n = seq.collect_span(0.0, 0.1)
+    assert ev_n >= 6u64
+
+    // Punch recording test: window [4.0, 12.0) on Clip 0
+    seq.rec_enabled = true
+    seq.punch_enabled = true
+    seq.punch_in_beat = 4.0
+    seq.punch_out_beat = 12.0
+    seq.rec_clip_id = 0u32
+    seq.rec_scale_root = 2u32
+    seq.rec_scale_id = 3u32 // D Dorian
+    seq.rec_cursor = 20u64
+
+    // Outside punch window -> must NOT record
+    seq.record_note_on(2.0, 62u32, 0.9)
+    assert !seq.clips[0].notes[20].active
+
+    // Inside punch window -> records & snaps F# (66) -> F (65)
+    seq.record_note_on(6.0, 66u32, 0.9)
+    assert seq.clips[0].notes[20].active
+    assert seq.clips[0].notes[20].pitch == 65u32
+    assert std.f64.abs(seq.clips[0].notes[20].start_beat - 6.0) < 1.0e-6
+
+    seq.record_note_off(7.25, 66u32)
+    assert std.f64.abs(seq.clips[0].notes[20].dur_beat - 1.25) < 1.0e-6
+}
+
+test "phase3 audio clip equal-power crossfade split and zero-alloc warp" {
+    let bank = flodium.daw.AudioClipBank.new(48000.0)
+    // Clip 0 is seeded on track 3 across 0..8 beats; split at beat 4 with 0.5-beat equal-power xfade
+    let right_id = bank.split_clip(0u32, 4.0, 0.5, 0.5)
+    assert right_id >= 2i32
+    let rid = right_id.to_u64()
+    assert bank.clips[0].start_beat == 0.0
+    assert std.f64.abs(bank.clips[0].len_beats - 4.25) < 1.0e-6
+    assert std.f64.abs(bank.clips[rid].start_beat - 3.75) < 1.0e-6
+    assert std.f64.abs(bank.clips[0].fade_out_beats - 0.5) < 1.0e-6
+    assert std.f64.abs(bank.clips[rid].fade_in_beats - 0.5) < 1.0e-6
+
+    // Enable tempo warp + pitch shift and verify zero-alloc finite stereo output across overlap region
+    bank.clips[0].warp_enabled = true
+    bank.clips[0].warp_ratio = 1.25
+    bank.clips[0].pitch_semi = 3.0
+    bank.clips[rid].warp_enabled = true
+    bank.clips[rid].warp_ratio = 0.85
+    bank.clips[rid].pitch_semi = -2.0
+
+    let buf = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+    let spb = 48000.0 * 60.0 / 124.0
+    let start_s = (3.7 * spb).to_u64()
+    let energy: f64 = 0.0
+    for blk in 0u64..120u64 {
+        run_audio_clip_hot(bank, 3u32, start_s + blk * 128u64, spb, mut buf[0u64..128u64])
+        for i in 0u64..128u64 {
+            let l = std.simd.f64x2.lane(buf[i], 0u64)
+            let r = std.simd.f64x2.lane(buf[i], 1u64)
+            assert std.f64.is_finite(l) && std.f64.is_finite(r)
+            energy += l * l + r * r
+        }
+    }
+    assert energy > 1.0
+}
+
+test "phase3 full engine arrangement playback zero-alloc budget" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.set_active_tracks(4u64)
+    eng.flags = flodium.dsp.FLAG_FULL_P2
+    eng.set_seq_enabled(true)
+    eng.set_track_source(0u64, flodium.dsp.SRC_VA_SYNTH)
+    eng.set_track_source(1u64, flodium.dsp.SRC_FM_SYNTH)
+    eng.set_track_source(2u64, flodium.dsp.SRC_SAMPLER)
+    eng.set_track_source(3u64, flodium.dsp.SRC_AUDIO_CLIP)
+    for t in 0u64..4u64 {
+        eng.tracks[t].gain_target = 0.45
+        eng.tracks[t].gain_smooth = 0.45
+    }
+    let _ = eng.set_track_send(0u64, 1u32, flodium.daw.BUS_RETURN_CONVOLVER, 0.25, false)
+
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    let tel = Vec.filled<f32>(flodium.dsp.TELEMETRY_FLOATS, 0.0f32)
+    let energy: f64 = 0.0
+    for _ in 0u64..40u64 {
+        let n = run_hot_block(mut eng, mut out_l, mut out_r, mut tel)
+        assert n == 128u32
+        for i in 0u64..128u64 {
+            assert std.f32.is_finite(out_l[i]) && std.f32.is_finite(out_r[i])
+            energy += out_l[i].to_f64() * out_l[i].to_f64() + out_r[i].to_f64() * out_r[i].to_f64()
+        }
+    }
+    assert energy > 1.0
+    assert eng.va_synth.has_active_voices()
+    assert eng.fm_synth.has_active_voices()
+}
+
+

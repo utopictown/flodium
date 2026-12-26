@@ -34,7 +34,7 @@ async function runBenchmark() {
   const imports = WebAssembly.Module.imports(mod);
   const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
 
-  console.log('=== Flodium Phase-2 Blood WASM SIMD128 Benchmark ===');
+  console.log('=== Flodium Phase-3 Blood WASM SIMD128 Benchmark ===');
   console.log(`Binary      : ${path.relative(process.cwd(), wasmPath)} (${(wasmBytes.length / 1024).toFixed(1)} KiB)`);
   console.log(`Host imports: ${imports.length} (freestanding zero-import required)`);
   console.log(`Exports     : ${exportsList.filter((n) => n.startsWith('flodium_') || n.startsWith('blood_') || n === 'memory').join(', ')}`);
@@ -176,6 +176,20 @@ async function runBenchmark() {
         ex.flodium_engine_note_on(handle, 3, n, 0.8);
       }
     }),
+    measureScenario('Phase3 Arrange+Warp+FX', 4, FLAG_ALL | FLAG_CONVOLVER, 150, 1500, () => {
+      ex.flodium_engine_seek(handle, 0);
+      ex.flodium_engine_set_seq_enabled(handle, 1);
+      ex.flodium_engine_set_track_source(handle, 0, 1);
+      ex.flodium_engine_set_track_source(handle, 1, 2);
+      ex.flodium_engine_set_track_source(handle, 2, 3);
+      ex.flodium_engine_set_track_source(handle, 3, 4);
+      ex.flodium_engine_set_track_gain(handle, 0, 0.35);
+      ex.flodium_engine_set_track_gain(handle, 1, 0.35);
+      ex.flodium_engine_set_track_gain(handle, 2, 0.35);
+      ex.flodium_engine_set_track_gain(handle, 3, 0.45);
+      ex.flodium_engine_audio_clip_upsert(handle, 0, 3, 0, 0.0, 8.0, 0.0, 0.25, 0.25, 5, 0.85, 1.15, 2.0);
+      ex.flodium_engine_audio_clip_split(handle, 0, 4.0, 0.25);
+    }),
   ];
 
   console.log(
@@ -190,17 +204,19 @@ async function runBenchmark() {
 
   const gate = scenarios[5]; // 64 tracks (FULL GATE)
   const p2 = scenarios[7];   // VA+FM+Smp 24v+Conv+FFT
-  const passBudget = gate.budgetPct < BUDGET_GATE_PCT && gate.wallBudgetPct < BUDGET_GATE_PCT;
+  const p3 = scenarios[8];   // Phase3 Arrange+Warp+FX
+  const passBudget = gate.budgetPct < BUDGET_GATE_PCT && gate.wallBudgetPct < BUDGET_GATE_PCT && p3.budgetPct < BUDGET_GATE_PCT;
   const passP99 = gate.p99Us < QUANTUM_US * 0.5;
-  const passHeap = gate.heapDelta === 0 && p2.heapDelta === 0;
-  const passAudio = gate.nonFinite === 0 && gate.energy > 1.0 && gate.maxAbs <= 0.995 && p2.nonFinite === 0;
+  const passHeap = gate.heapDelta === 0 && p2.heapDelta === 0 && p3.heapDelta === 0;
+  const passAudio = gate.nonFinite === 0 && gate.energy > 1.0 && gate.maxAbs <= 0.995 && p2.nonFinite === 0 && p3.nonFinite === 0 && p3.energy > 0.01;
 
-  console.log('\n=== PHASE-2 DSP GATE VERDICT (64ch + 8-Bus DAG + PDC + Instruments + Convolver + FFT) ===');
+  console.log('\n=== PHASE-3 DSP GATE VERDICT (64ch + 8-Bus DAG + Instruments + Convolver + Arrange/Warp) ===');
   console.log(`  64ch DSP Budget < 30% (<800 us) : ${passBudget ? 'PASS' : 'FAIL'} (CPU ${gate.budgetPct.toFixed(2)}% = ${gate.cpuMeanUs.toFixed(1)} us | Wall ${gate.wallBudgetPct.toFixed(2)}% = ${gate.meanUs.toFixed(1)} us, ${gate.rtFactor.toFixed(1)}x realtime)`);
   console.log(`  64ch P99 < 50% (<1333 us)       : ${passP99 ? 'PASS' : 'FAIL'} (${gate.p99Us.toFixed(1)} us = ${gate.p99Pct.toFixed(2)}%, VM wall>Q=${gate.xruns}/10000)`);
   console.log(`  24v VA+FM+Smp+Conv+FFT          : ${p2.budgetPct.toFixed(2)}% (${p2.cpuMeanUs.toFixed(1)} us mean, ${p2.rtFactor.toFixed(1)}x realtime)`);
-  console.log(`  WASM Heap Growth (== 0 B)       : ${passHeap ? 'PASS' : 'FAIL'} (delta=${gate.heapDelta} B / ${p2.heapDelta} B; total ${(p2.memAfter / 1024).toFixed(0)} KiB)`);
-  console.log(`  Audio Integrity (finite/limited): ${passAudio ? 'PASS' : 'FAIL'} (peak=${gate.maxAbs.toFixed(4)}, lufs=${gate.lufs.toFixed(1)}, nonFinite=${gate.nonFinite})`);
+  console.log(`  Phase3 Arrange+Warp+FX < 30%    : ${p3.budgetPct < BUDGET_GATE_PCT ? 'PASS' : 'FAIL'} (${p3.budgetPct.toFixed(2)}% = ${p3.cpuMeanUs.toFixed(1)} us mean, ${p3.rtFactor.toFixed(1)}x realtime)`);
+  console.log(`  WASM Heap Growth (== 0 B)       : ${passHeap ? 'PASS' : 'FAIL'} (delta=${gate.heapDelta}/${p2.heapDelta}/${p3.heapDelta} B; total ${(p3.memAfter / 1024).toFixed(0)} KiB)`);
+  console.log(`  Audio Integrity (finite/limited): ${passAudio ? 'PASS' : 'FAIL'} (peak=${gate.maxAbs.toFixed(4)}, lufs=${gate.lufs.toFixed(1)}, nonFinite=${gate.nonFinite}/${p3.nonFinite})`);
 
   ex.flodium_engine_destroy(handle);
   ex.blood_free(outLOff, BLOCK_SIZE * 4);

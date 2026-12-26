@@ -28,10 +28,21 @@ A pro web-based DAW built in **Blood** (`wasm32-unknown-unknown` SIMD128 + `Audi
   - **64ch + True-Stereo Convolver IR + FFT:** `29.53%` CPU (`787.4 µs` mean, `0` xruns, `0 B` heap growth)
   - **24-Voice VA + FM + Sampler + Convolver + FFT:** `20.39%` CPU (`543.6 µs` mean, **4.9x real-time**, `0 B` heap growth)
 
+### Phase 3 — Ableton/Bitwig Arrangement Timeline, Non-Destructive Audio/MIDI Clips, Warp & Pro Piano Roll (Passed)
+- **Sample-Accurate MIDI Sequencer ([src/daw/midi_seq.blood](src/daw/midi_seq.blood)):** 32 pre-allocated clips × 128 notes × 64 CC/pitch-bend points, zero audio-thread heap allocations, built-in scale lock (`Chromatic`, `Major`, `Natural Minor`, `Dorian`, `Minor Pentatonic`, `Harmonic Minor`), quantize + odd-step swing, non-destructive clip splitting (`offset_beats` preserving note-offs across split edges), punch-in/out live recording, and 3 seeded musical clips (`VA Bass · Dm`, `FM Chords · Dm9`, `Sampler · Motif`).
+- **Non-Destructive Audio Clips, Crossfade Splits & Dual-Grain Warp ([src/daw/audio_clips.blood](src/daw/audio_clips.blood)):** 4 procedural 48k-frame studio stem pools (`Studio Drum Groove`, `Analog Bass Riff`, `Mint Pad Texture`, `Percussion Top Loop`) + WAV stem loader, 32 clip slots, `Linear`/`EqualPower`/`SCurve` fade envelopes, non-destructive equal-power crossfade splits, 4-point Catmull-Rom interpolation, and zero-alloc dual-grain constant-power Hann OLA tempo warp (`0.5x–2.0x`) + independent pitch shift (`-12..+12 st`).
+- **Instrument Pitch Bend ([src/dsp/va_synth.blood](src/dsp/va_synth.blood), [src/dsp/fm_synth.blood](src/dsp/fm_synth.blood), [src/dsp/sampler.blood](src/dsp/sampler.blood)):** Live `pitch_bend_semi` multiplier driven by sequencer `EV_PITCH_BEND` events alongside `EV_CC_MOD` modulation of VA cutoff / FM mod index / Sampler cutoff.
+- **Hybrid Arrangement & Pro Piano Roll UI ([web/arrangement.js](web/arrangement.js), [web/piano_roll.js](web/piano_roll.js), [web/gpu_renderer.js](web/gpu_renderer.js)):** Interactive clip overlays with fade slopes, amber crossfade overlaps, loop/punch braces, selected mint outline, horizontal drag/resize (0.25-beat snap), `Shift+S` / `Split` button, floating Clip Inspector bar, C2–C6 Piano Roll with clickable audition gutter, scale-row tinting, quantize + swing, and interactive Velocity / CC1 Mod / Pitch Bend expression lane.
+- **Measured Phase-3 Gate (V8 WASM SIMD128, `211.0 KiB` binary, `0` host imports, `15/15` Blood tests, `0` lint findings):**
+  - **64ch FULL GATE:** `23.46%` CPU (`625.6 µs` CPU, `635.3 µs` wall, `945.4 µs` P99, **4.3x real-time**, `0 B` heap growth)
+  - **64ch + True-Stereo Convolver IR + FFT:** `28.96%` CPU (`772.1 µs` mean, **3.5x real-time**, `0 B` heap growth)
+  - **24-Voice VA + FM + Sampler + Convolver + FFT:** `20.45%` CPU (`545.4 µs` mean, **4.9x real-time**, `0 B` heap growth)
+  - **Phase 3 Arrange + Warp + FX (VA/FM/Sampler/Warped AudioClip + Convolver + FFT):** `21.35%` CPU (`569.4 µs` mean, `939.9 µs` P99, `0/1500` xruns, **4.7x real-time**, `0 B` heap growth)
+
 ## Build, Test, Benchmark & Run
 
 ```sh
-# 1. Run Blood zero-allocation @budget, PDC, DAG, FFT, Convolver, VA/FM/Sampler, and audition tests
+# 1. Run Blood zero-allocation @budget, PDC, DAG, FFT, Convolver, VA/FM/Sampler, MIDI/Warp & audition tests
 blood test && blood check && blood lint
 
 # 2. Build freestanding WASM SIMD128 DSP module

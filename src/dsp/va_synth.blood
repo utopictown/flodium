@@ -149,6 +149,7 @@ pub struct VaSynth {
     pub flt_d: f64
     pub flt_s: f64
     pub flt_r: f64
+    pub pitch_bend_semi: f64
     pub gain: f64
     pub voices: Vec<VaVoice>
 }
@@ -186,6 +187,7 @@ pub fn VaSynth.new(sample_rate: f64) -> VaSynth {
         flt_d: 0.28
         flt_s: 0.25
         flt_r: 0.25
+        pitch_bend_semi: 0.0
         gain: 0.32
         voices
     }
@@ -291,6 +293,7 @@ pub fn VaSynth.process_block(mut s: VaSynth, mut out: [simd<f64, 2>]) {
 
     let sr = s.sample_rate
     let inv_sr = s.inv_sr
+    let bend_mult = if std.f64.abs(s.pitch_bend_semi) < 1.0e-6 { 1.0 } else { std.f64.pow(2.0, s.pitch_bend_semi / 12.0) }
     let osc2_ratio = std.f64.pow(2.0, (s.osc2_semi + s.detune_cents * 0.01) / 12.0)
     let mix1 = 1.0 - s.osc_mix
     let mix2 = s.osc_mix
@@ -302,7 +305,7 @@ pub fn VaSynth.process_block(mut s: VaSynth, mut out: [simd<f64, 2>]) {
         if !s.voices[v_idx].active {
             continue
         }
-        let dt1 = s.voices[v_idx].freq * inv_sr
+        let dt1 = s.voices[v_idx].freq * inv_sr * bend_mult
         let dt2 = dt1 * osc2_ratio
         let dt_sub = dt1 * 0.5
         let ph1 = s.voices[v_idx].ph1
