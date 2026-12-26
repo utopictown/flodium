@@ -222,6 +222,14 @@ pub fn StereoSampler.note_off(mut s: StereoSampler, note: u32) {
     }
 }
 
+pub fn StereoSampler.all_notes_off(mut s: StereoSampler) {
+    s.pitch_bend_semi = 0.0
+    for i in 0u64..SAMPLER_VOICES {
+        s.voices[i].active = false
+        s.voices[i].amp_env = AdsrState.idle()
+    }
+}
+
 pub fn StereoSampler.has_active_voices(s: StereoSampler) -> bool {
     for i in 0u64..SAMPLER_VOICES {
         if s.voices[i].active { break true }

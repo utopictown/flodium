@@ -303,6 +303,7 @@ pub struct DawEngine {
     pub seq_enabled: bool
     pub midi_seq: flodium.daw.MidiSequencer
     pub audio_clips: flodium.daw.AudioClipBank
+    pub dither: TpdfDither
 }
 
 pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
@@ -346,6 +347,7 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
         seq_enabled: false
         midi_seq: flodium.daw.MidiSequencer.new()
         audio_clips: flodium.daw.AudioClipBank.new(sr)
+        dither: TpdfDither.new()
     }
     let spb = eng.transport.samples_per_beat()
     eng.automation.lanes[0].target = .MasterGain
@@ -679,6 +681,76 @@ pub fn DawEngine.audio_clip_split(mut e: DawEngine, clip_id: u32, split_beat: f6
 
 pub fn DawEngine.load_audio_pool(mut e: DawEngine, pool_id: u32, pcm_l: [f32], pcm_r: [f32]) -> bool {
     e.audio_clips.load_pool_pcm(pool_id, pcm_l, pcm_r)
+}
+
+pub fn DawEngine.clear_clips(mut e: DawEngine) {
+    e.midi_seq.clear_all()
+    e.audio_clips.clear_all()
+}
+
+pub fn DawEngine.reset_dsp(mut e: DawEngine) {
+    e.transport.seek(0u64)
+    e.va_synth.all_notes_off()
+    e.fm_synth.all_notes_off()
+    e.sampler.all_notes_off()
+    e.dither.reset()
+    e.meter.reset_block_peaks()
+    e.limiter.last_true_peak = 0.0
+    e.limiter.last_gr_db = 0.0
+    e.master_gain_smooth = e.master_gain_target
+    for t in 0u64..MAX_TRACKS {
+        e.tracks[t].gain_smooth = e.tracks[t].gain_target
+        e.tracks[t].peak_l = 0.0
+        e.tracks[t].peak_r = 0.0
+    }
+    for b in 0u64..MAX_BUSES {
+        e.buses[b].gain_smooth = e.buses[b].gain_target
+        e.buses[b].peak_l = 0.0
+        e.buses[b].peak_r = 0.0
+    }
+}
+
+pub fn DawEngine.set_live_expression(mut e: DawEngine, inst_kind: u32, kind: u32, val: f64) {
+    let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    if kind == 0u32 {
+        let m = std.f64.clamp(val, 0.0, 1.0)
+        if target == SRC_VA_SYNTH {
+            e.va_synth.cutoff_hz = 220.0 + m * 5800.0
+        } else if target == SRC_FM_SYNTH {
+            e.fm_synth.mod_index = 0.15 + m * 1.65
+        } else if target == SRC_SAMPLER {
+            e.sampler.cutoff_hz = 400.0 + m * 14000.0
+        }
+    } else if kind == 1u32 {
+        let pb = std.f64.clamp(val, -12.0, 12.0)
+        if target == SRC_VA_SYNTH {
+            e.va_synth.pitch_bend_semi = pb
+        } else if target == SRC_FM_SYNTH {
+            e.fm_synth.pitch_bend_semi = pb
+        } else if target == SRC_SAMPLER {
+            e.sampler.pitch_bend_semi = pb
+        }
+    }
+}
+
+pub fn DawEngine.quantize_pcm16_bytes(
+    mut e: DawEngine,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    e.dither.quantize_pcm16_bytes(mode, in_l, in_r, mut out_bytes)
+}
+
+pub fn DawEngine.quantize_pcm24_bytes(
+    mut e: DawEngine,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    e.dither.quantize_pcm24_bytes(mode, in_l, in_r, mut out_bytes)
 }
 
 pub fn DawEngine.set_track_output_bus(mut e: DawEngine, idx: u64, bus: u32) -> bool {

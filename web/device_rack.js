@@ -18,6 +18,7 @@ import {
   CMD_SET_INST_PARAM,
   CMD_SET_CONV_PRESET,
   CMD_SET_TRACK_SEND,
+  CMD_SET_LIVE_EXPR,
   FLAG_CONVOLVER,
   SRC_POLYBLEP,
   SRC_VA_SYNTH,
@@ -188,9 +189,37 @@ export class DeviceRackController {
     }
   }
 
+  getState() {
+    return {
+      selectedTrack: this.selectedTrack,
+      sourceKinds: [...this.sourceKinds],
+      presets: [...this.presets],
+      eqBands: this.eqBands.map((list) => list.map((b) => ({ ...b }))),
+      comps: this.comps.map((c) => ({ ...c })),
+      convPreset: this.convPreset,
+      convWet: this.convWet,
+      convSend: this.convSend,
+    };
+  }
+
+  setState(st, syncWorklet = true) {
+    if (!st) return;
+    if (typeof st.selectedTrack === 'number') this.selectedTrack = st.selectedTrack;
+    if (Array.isArray(st.sourceKinds)) this.sourceKinds = [...st.sourceKinds];
+    if (Array.isArray(st.presets)) this.presets = [...st.presets];
+    if (Array.isArray(st.eqBands)) this.eqBands = st.eqBands.map((list) => list.map((b) => ({ ...b })));
+    if (Array.isArray(st.comps)) this.comps = st.comps.map((c) => ({ ...c }));
+    if (typeof st.convPreset === 'number') this.convPreset = st.convPreset;
+    if (typeof st.convWet === 'number') this.convWet = st.convWet;
+    if (typeof st.convSend === 'number') this.convSend = st.convSend;
+    this.render();
+    if (syncWorklet) this.syncAllToWorklet();
+  }
+
   bindKeyboardAndMidi() {
     window.addEventListener('keydown', (e) => {
       if (e.repeat || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       const note = KEY_MAP[e.code];
       if (note !== undefined) {
         this.pushNoteOn(note, 0.85);
@@ -212,13 +241,30 @@ export class DeviceRackController {
             input.onmidimessage = (msg) => {
               const [status, d1, d2] = msg.data;
               const cmd = status & 0xF0;
-              if (cmd === 0x90 && d2 > 0) this.pushNoteOn(d1, d2 / 127.0);
-              else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) this.pushNoteOff(d1);
+              const i32 = this.hooks.getSabI32();
+              const inst = this.getActiveInstKind();
+              if (cmd === 0x90 && d2 > 0) {
+                this.pushNoteOn(d1, d2 / 127.0);
+                if (this.hooks.onMidiEvent) this.hooks.onMidiEvent(`Note On ${d1} vel ${d2}`);
+              } else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) {
+                this.pushNoteOff(d1);
+                if (this.hooks.onMidiEvent) this.hooks.onMidiEvent(`Note Off ${d1}`);
+              } else if (cmd === 0xB0 && d1 === 1) {
+                const modVal = d2 / 127.0;
+                if (i32) pushCommand8(i32, CMD_SET_LIVE_EXPR, inst, 0, floatToBits(modVal));
+                if (this.hooks.onMidiEvent) this.hooks.onMidiEvent(`CC1 Mod ${d2}`);
+              } else if (cmd === 0xE0) {
+                const pb14 = (d2 << 7) | d1;
+                const semi = ((pb14 - 8192) / 8192.0) * 2.0;
+                if (i32) pushCommand8(i32, CMD_SET_LIVE_EXPR, inst, 1, floatToBits(semi));
+                if (this.hooks.onMidiEvent) this.hooks.onMidiEvent(`Pitch Bend ${semi >= 0 ? '+' : ''}${semi.toFixed(2)} st`);
+              }
             };
           }
           this.midiStatus = count > 0 ? `WebMIDI (${count} dev)` : 'Keys / WebMIDI Ready';
           const badge = this.root.querySelector('[data-midi-badge]');
           if (badge) badge.textContent = this.midiStatus;
+          if (this.hooks.onMidiEvent) this.hooks.onMidiEvent(this.midiStatus, true);
         };
         bindInputs();
         access.onstatechange = bindInputs;
@@ -380,11 +426,12 @@ export class DeviceRackController {
       const i32 = this.hooks.getSabI32();
       if (i32) {
         pushCommand8(i32, CMD_SET_TRACK_SOURCE, this.selectedTrack, kind);
-        if (kind >= SRC_VA_SYNTH) {
+        if (kind >= SRC_VA_SYNTH && kind <= SRC_SAMPLER) {
           pushCommand8(i32, CMD_SET_INST_PRESET, kind, 0);
         }
       }
       this.render();
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated(`CH ${this.selectedTrack + 1} Source`);
     });
 
     this.root.querySelector('[data-preset-sel]').addEventListener('change', (e) => {
@@ -392,9 +439,10 @@ export class DeviceRackController {
       this.presets[this.selectedTrack] = preset;
       const kind = this.sourceKinds[this.selectedTrack];
       const i32 = this.hooks.getSabI32();
-      if (i32 && kind >= SRC_VA_SYNTH) {
+      if (i32 && kind >= SRC_VA_SYNTH && kind <= SRC_SAMPLER) {
         pushCommand8(i32, CMD_SET_INST_PRESET, kind, preset);
       }
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated(`CH ${this.selectedTrack + 1} Preset`);
     });
 
     for (const inp of this.root.querySelectorAll('[data-macro]')) {
@@ -405,9 +453,10 @@ export class DeviceRackController {
         if (valEl) valEl.textContent = v >= 100 ? String(Math.round(v)) : v.toFixed(2);
         const i32 = this.hooks.getSabI32();
         const kind = this.sourceKinds[this.selectedTrack];
-        if (i32 && kind >= SRC_VA_SYNTH) {
+        if (i32 && kind >= SRC_VA_SYNTH && kind <= SRC_SAMPLER) {
           pushCommand8(i32, CMD_SET_INST_PARAM, kind, id, floatToBits(v));
         }
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Macro ${id}`, `macro_${this.selectedTrack}_${id}`);
       });
     }
 
@@ -445,6 +494,7 @@ export class DeviceRackController {
             floatToBits(c.attack), floatToBits(c.release), floatToBits(c.makeup),
           );
         }
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Comp ${key}`, `comp_${this.selectedTrack}_${key}`);
       });
     }
 
@@ -461,6 +511,7 @@ export class DeviceRackController {
       this.convPreset = Number(e.target.value);
       const i32 = this.hooks.getSabI32();
       if (i32) pushCommand8(i32, CMD_SET_CONV_PRESET, this.convPreset, floatToBits(this.convWet));
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated('Convolver Preset');
     });
 
     this.root.querySelector('[data-conv-wet]').addEventListener('input', (e) => {
@@ -468,6 +519,7 @@ export class DeviceRackController {
       this.root.querySelector('[data-conv-wet-val]').textContent = this.convWet.toFixed(2);
       const i32 = this.hooks.getSabI32();
       if (i32) pushCommand8(i32, CMD_SET_CONV_PRESET, this.convPreset, floatToBits(this.convWet));
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated('Convolver Wet', 'conv_wet');
     });
 
     this.root.querySelector('[data-conv-send]').addEventListener('input', (e) => {
@@ -478,6 +530,7 @@ export class DeviceRackController {
         const packed = (this.selectedTrack & 0xFF) | (1 << 8) | (BUS_RETURN_CONVOLVER << 10);
         pushCommand8(i32, CMD_SET_TRACK_SEND, packed, floatToBits(this.convSend));
       }
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated('Convolver Send', 'conv_send');
     });
 
     const irInp = this.root.querySelector('[data-load-ir]');
@@ -534,6 +587,9 @@ export class DeviceRackController {
       });
 
       cv.addEventListener('pointerup', (e) => {
+        if (this.draggingBand >= 0 && this.hooks.onStateMutated) {
+          this.hooks.onStateMutated(`EQ Band ${this.draggingBand + 1}`, `eq_${this.selectedTrack}_${this.draggingBand}`);
+        }
         this.draggingBand = -1;
         if (cv.hasPointerCapture(e.pointerId)) cv.releasePointerCapture(e.pointerId);
       });

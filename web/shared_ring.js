@@ -54,6 +54,10 @@ export const CMD_MIDI_CLIP_QUANTIZE = 33;
 export const CMD_MIDI_CLIP_SCALE_LOCK = 34;
 export const CMD_AUDIO_CLIP_UPSERT = 35;
 export const CMD_AUDIO_CLIP_SPLIT = 36;
+// Phase-4 Commands
+export const CMD_SET_LIVE_EXPR = 37;
+export const CMD_CLEAR_CLIPS = 38;
+export const CMD_RESET_DSP = 39;
 
 export const FLAG_EQ = 1;
 export const FLAG_COMP = 2;

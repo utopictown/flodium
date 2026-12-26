@@ -44,6 +44,9 @@ import {
   CMD_MIDI_CLIP_SCALE_LOCK,
   CMD_AUDIO_CLIP_UPSERT,
   CMD_AUDIO_CLIP_SPLIT,
+  CMD_SET_LIVE_EXPR,
+  CMD_CLEAR_CLIPS,
+  CMD_RESET_DSP,
   FLAG_ALL,
   NO_SIDECHAIN,
   bitsToFloat,
@@ -360,6 +363,12 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
         );
       } else if (type === CMD_AUDIO_CLIP_SPLIT) {
         ex.flodium_engine_audio_clip_split(h, a0 >>> 0, bitsToFloat(i1), bitsToFloat(i2));
+      } else if (type === CMD_SET_LIVE_EXPR) {
+        ex.flodium_engine_set_live_expression(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_CLEAR_CLIPS) {
+        ex.flodium_engine_clear_clips(h);
+      } else if (type === CMD_RESET_DSP) {
+        ex.flodium_engine_reset_dsp(h);
       }
     }
   }

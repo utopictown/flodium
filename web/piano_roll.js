@@ -142,6 +142,7 @@ export class PianoRollController {
     }
     this.draw(this.lastBeat);
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+    if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Quantize ${clip.name}`);
   }
 
   applyScaleLock(idx) {
@@ -159,6 +160,9 @@ export class PianoRollController {
     }
     this.draw(this.lastBeat);
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+    if (this.hooks.onStateMutated && clip && sc.id !== 0) {
+      this.hooks.onStateMutated(`Scale Lock ${sc.label}`);
+    }
   }
 
   addQuickNote() {
@@ -177,6 +181,7 @@ export class PianoRollController {
     this.refreshClipOptions();
     this.draw(this.lastBeat);
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+    if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Add Note ${clip.name}`);
   }
 
   clearNotes() {
@@ -187,6 +192,7 @@ export class PianoRollController {
     this.refreshClipOptions();
     this.draw(this.lastBeat);
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+    if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Clear ${clip.name}`);
   }
 
   renderShell() {
@@ -471,6 +477,7 @@ export class PianoRollController {
         this.refreshClipOptions();
         this.draw(this.lastBeat);
         if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Draw Note ${clip.name}`);
       }
     });
 
@@ -501,7 +508,13 @@ export class PianoRollController {
         if (i32 && clip) pushCommand8(i32, CMD_NOTE_OFF, clip.instKind, this.auditionNote);
         this.auditionNote = -1;
       }
-      this.dragState = null;
+      if (this.dragState) {
+        const ds = this.dragState;
+        this.dragState = null;
+        if (this.hooks.onStateMutated) {
+          this.hooks.onStateMutated(ds.kind === 'resize' ? 'Resize Note' : 'Move Note');
+        }
+      }
     });
 
     this.prCanvas.addEventListener('contextmenu', (e) => {
@@ -521,6 +534,7 @@ export class PianoRollController {
           this.refreshClipOptions();
           this.draw(this.lastBeat);
           if (this.hooks.onClipsChanged) this.hooks.onClipsChanged();
+          if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Delete Note ${clip.name}`);
           break;
         }
       }
@@ -545,6 +559,7 @@ export class PianoRollController {
           best.vel = Math.max(0.05, norm);
           this.syncNote(clip, best);
           this.draw(this.lastBeat);
+          if (this.hooks.onStateMutated) this.hooks.onStateMutated('Edit Velocity', `vel_${clip.uid}_${best.idx}`);
         }
       } else {
         const kind = this.laneMode === 'mod' ? 0 : 1;
@@ -565,6 +580,9 @@ export class PianoRollController {
           }
         }
         this.draw(this.lastBeat);
+        if (this.hooks.onStateMutated) {
+          this.hooks.onStateMutated(kind === 0 ? 'Edit CC1 Mod' : 'Edit Pitch Bend', `cc_${clip.uid}_${kind}`);
+        }
       }
     });
   }

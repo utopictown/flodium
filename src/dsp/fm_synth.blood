@@ -180,6 +180,19 @@ pub fn FmSynth.note_off(mut s: FmSynth, note: u32) {
     }
 }
 
+pub fn FmSynth.all_notes_off(mut s: FmSynth) {
+    s.pitch_bend_semi = 0.0
+    for i in 0u64..FM_VOICES {
+        s.voices[i].active = false
+        s.voices[i].fb0 = 0.0
+        s.voices[i].fb1 = 0.0
+        s.voices[i].env0 = AdsrState.idle()
+        s.voices[i].env1 = AdsrState.idle()
+        s.voices[i].env2 = AdsrState.idle()
+        s.voices[i].env3 = AdsrState.idle()
+    }
+}
+
 pub fn FmSynth.has_active_voices(s: FmSynth) -> bool {
     for i in 0u64..FM_VOICES {
         if s.voices[i].active { break true }

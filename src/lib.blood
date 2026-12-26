@@ -417,6 +417,58 @@ pub fn flodium_engine_load_audio_pool(handle: u64, pool_id: u32, pcm_l: [f32], p
     if eng.load_audio_pool(pool_id, pcm_l, pcm_r) { 1u32 } else { 0u32 }
 }
 
+// ── Phase-4 Persistence Reset, Live Expression & Offline Mastering Dither Exports ──
+
+@export("flodium_engine_clear_clips")
+pub fn flodium_engine_clear_clips(handle: u64) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.clear_clips()
+    1u32
+}
+
+@export("flodium_engine_reset_dsp")
+pub fn flodium_engine_reset_dsp(handle: u64) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.reset_dsp()
+    1u32
+}
+
+@export("flodium_engine_set_live_expression")
+pub fn flodium_engine_set_live_expression(handle: u64, inst_kind: u32, kind: u32, val: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_live_expression(inst_kind, kind, val.to_f64())
+    1u32
+}
+
+@export("flodium_engine_quantize_pcm16")
+pub fn flodium_engine_quantize_pcm16(
+    handle: u64,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.quantize_pcm16_bytes(mode, in_l, in_r, mut out_bytes)
+}
+
+@export("flodium_engine_quantize_pcm24")
+pub fn flodium_engine_quantize_pcm24(
+    handle: u64,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.quantize_pcm24_bytes(mode, in_l, in_r, mut out_bytes)
+}
+
 pub fn handle_process(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> u32 {
     let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
     defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
@@ -486,6 +538,12 @@ pub fn root(flag: u32) -> u32 {
         let _ = flodium_engine_audio_clip_upsert(h, 0u32, 3u32, 0u32, 0.0f32, 8.0f32, 0.0f32, 0.25f32, 0.25f32, 5u32, 0.85f32, 1.0f32, 0.0f32)
         let _ = flodium_engine_audio_clip_split(h, 0u32, 4.0f32, 0.25f32)
         let _ = flodium_engine_load_audio_pool(h, 0u32, tiny, tiny)
+        let _ = flodium_engine_clear_clips(h)
+        let _ = flodium_engine_reset_dsp(h)
+        let _ = flodium_engine_set_live_expression(h, dsp.SRC_VA_SYNTH, 0u32, 0.5f32)
+        let pcm_b: [u8; 48] = [0u8; 48]
+        let _ = flodium_engine_quantize_pcm16(h, dsp.DITHER_SHAPED, tiny, tiny, mut pcm_b)
+        let _ = flodium_engine_quantize_pcm24(h, dsp.DITHER_TPDF, tiny, tiny, mut pcm_b)
         let l: [f32; 128] = [0.0f32; 128]
         let r: [f32; 128] = [0.0f32; 128]
         let _ = flodium_engine_process(h, mut l, mut r)

@@ -8,8 +8,11 @@ import {
   floatToBits,
   CMD_MIDI_CLIP_UPSERT,
   CMD_MIDI_CLIP_SPLIT,
+  CMD_MIDI_NOTE_UPSERT,
+  CMD_MIDI_CC_UPSERT,
   CMD_AUDIO_CLIP_UPSERT,
   CMD_AUDIO_CLIP_SPLIT,
+  CMD_CLEAR_CLIPS,
   SRC_VA_SYNTH,
   SRC_FM_SYNTH,
   SRC_SAMPLER,
@@ -150,12 +153,100 @@ export class ArrangementController {
     }
   }
 
-  syncAllToWorklet() {
+  syncClipFullToWorklet(clip) {
+    const i32 = this.hooks.getSabI32();
+    if (!i32 || !clip) return;
+    if (clip.kind === 'midi') {
+      pushCommand8(
+        i32, CMD_MIDI_CLIP_UPSERT, clip.engineId, clip.track, clip.instKind,
+        floatToBits(clip.startBeat), floatToBits(clip.lenBeats),
+      );
+      for (const n of clip.notes || []) {
+        const packed = (clip.engineId & 0xFFFF) | (((n.idx || 0) & 0xFFFF) << 16);
+        pushCommand8(
+          i32, CMD_MIDI_NOTE_UPSERT, packed, n.pitch >>> 0,
+          floatToBits(n.vel ?? 0.8), floatToBits(n.startBeat || 0), floatToBits(n.durBeat || 0.25),
+        );
+      }
+      for (const pt of clip.ccs || []) {
+        const packed = (clip.engineId & 0xFFFF) | (((pt.idx || 0) & 0xFFFF) << 16);
+        pushCommand8(
+          i32, CMD_MIDI_CC_UPSERT, packed, (pt.kind || 0) >>> 0,
+          floatToBits(pt.beat || 0), floatToBits(pt.value || 0),
+        );
+      }
+    } else {
+      this.packAudioUpsert(i32, clip);
+    }
+  }
+
+  syncAllToWorklet(clearFirst = false) {
     const i32 = this.hooks.getSabI32();
     if (!i32) return;
+    if (clearFirst) pushCommand8(i32, CMD_CLEAR_CLIPS);
     for (const c of this.clips) {
-      this.syncClipToWorklet(c);
+      this.syncClipFullToWorklet(c);
     }
+  }
+
+  getState() {
+    return {
+      selectedUid: this.selectedUid,
+      clips: this.clips.map((c) => c.kind === 'midi'
+        ? { ...c, notes: (c.notes || []).map((n) => ({ ...n })), ccs: (c.ccs || []).map((p) => ({ ...p })) }
+        : { ...c }),
+    };
+  }
+
+  setState(st, syncWorklet = true) {
+    if (!st || !Array.isArray(st.clips)) return;
+    this.clips = st.clips.map((c) => c.kind === 'midi'
+      ? { ...c, notes: (c.notes || []).map((n) => ({ ...n })), ccs: (c.ccs || []).map((p) => ({ ...p })) }
+      : { ...c });
+    this.selectedUid = st.selectedUid && this.clips.some((c) => c.uid === st.selectedUid)
+      ? st.selectedUid
+      : (this.clips[0]?.uid || null);
+    this.syncOverlay();
+    this.renderInspector();
+    if (syncWorklet) this.syncAllToWorklet(true);
+    if (this.hooks.onClipsChanged) this.hooks.onClipsChanged(this.clips, this.getSelectedClip());
+  }
+
+  addOrUpdateAudioPoolClip(poolId, label) {
+    const pid = Math.max(0, Math.min(3, poolId | 0));
+    const existing = this.clips.find((c) => c.kind === 'audio' && c.poolId === pid);
+    if (existing) {
+      existing.name = label || existing.name;
+      this.selectClip(existing.uid);
+      this.syncClipToWorklet(existing);
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Import Audio ${existing.name}`);
+      return existing;
+    }
+    const newId = this.allocateEngineId('audio');
+    if (newId < 0) return null;
+    const clip = {
+      uid: `a${newId}`,
+      engineId: newId,
+      kind: 'audio',
+      name: label || `Audio Pool ${pid + 1}`,
+      track: 3,
+      poolId: pid,
+      startBeat: 0,
+      lenBeats: 8,
+      srcOffsetSec: 0,
+      fadeInBeats: 0.25,
+      fadeOutBeats: 0.25,
+      fadeCurve: 1,
+      gain: 0.85,
+      warpEnabled: true,
+      warpRatio: 1.0,
+      pitchSemi: 0.0,
+    };
+    this.clips.push(clip);
+    this.selectClip(clip.uid);
+    this.syncClipToWorklet(clip);
+    if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Import Audio ${clip.name}`);
+    return clip;
   }
 
   allocateEngineId(kind) {
@@ -209,6 +300,7 @@ export class ArrangementController {
       this.syncOverlay();
       this.renderInspector();
       if (this.hooks.onClipsChanged) this.hooks.onClipsChanged(this.clips, rightClip);
+      if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Split ${rightClip.name}`);
       return rightClip;
     }
 
@@ -242,6 +334,7 @@ export class ArrangementController {
     this.syncOverlay();
     this.renderInspector();
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged(this.clips, rightAudio);
+    if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Split ${rightAudio.name}`);
     return rightAudio;
   }
 
@@ -290,9 +383,14 @@ export class ArrangementController {
   handlePointerUp() {
     if (!this.dragClip) return false;
     const c = this.dragClip;
+    const mode = this.dragMode;
+    const changed = c.startBeat !== this.dragOrigStart || c.lenBeats !== this.dragOrigLen;
     this.dragClip = null;
     this.dragMode = null;
     if (this.hooks.onClipsChanged) this.hooks.onClipsChanged(this.clips, c);
+    if (changed && this.hooks.onStateMutated) {
+      this.hooks.onStateMutated(`${mode === 'resize' ? 'Resize' : 'Move'} ${c.name}`);
+    }
     return true;
   }
 
@@ -349,6 +447,7 @@ export class ArrangementController {
         this.syncOverlay();
         this.syncClipToWorklet(c);
         this.renderInspector();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated(`Warp ${c.name}`);
       }
     });
     this.inspectorEl.addEventListener('input', (e) => {
@@ -358,10 +457,12 @@ export class ArrangementController {
         c.warpRatio = Number(e.target.value) / 100.0;
         this.syncClipToWorklet(c);
         this.renderInspector();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated('Warp Ratio', `warp_${c.uid}`);
       } else if (e.target.matches('[data-insp-pitch]')) {
         c.pitchSemi = Number(e.target.value);
         this.syncClipToWorklet(c);
         this.renderInspector();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated('Clip Pitch', `pitch_${c.uid}`);
       } else if (e.target.matches('[data-insp-fade]')) {
         const fv = Number(e.target.value) / 100.0;
         c.fadeInBeats = fv;
@@ -369,6 +470,7 @@ export class ArrangementController {
         this.syncOverlay();
         this.syncClipToWorklet(c);
         this.renderInspector();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated('Clip Fade', `fade_${c.uid}`);
       }
     });
     this.inspectorEl.addEventListener('change', (e) => {
@@ -379,6 +481,7 @@ export class ArrangementController {
         c.name = POOL_NAMES[c.poolId] || c.name;
         this.syncClipToWorklet(c);
         this.renderInspector();
+        if (this.hooks.onStateMutated) this.hooks.onStateMutated('Audio Pool');
       } else if (e.target.matches('[data-insp-wav]')) {
         const file = e.target.files && e.target.files[0];
         if (file) this.handleLoadWav(file);

@@ -266,6 +266,12 @@ pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
     bank
 }
 
+pub fn AudioClipBank.clear_all(mut bank: AudioClipBank) {
+    for ci in 0u64..MAX_AUDIO_CLIPS {
+        bank.clips[ci].active = false
+    }
+}
+
 pub fn AudioClipBank.load_pool_pcm(mut bank: AudioClipBank, pool_id: u32, src_l: [f32], src_r: [f32]) -> bool {
     let pid = pool_id.to_u64()
     if pid >= MAX_AUDIO_POOLS {

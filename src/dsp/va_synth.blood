@@ -275,6 +275,16 @@ pub fn VaSynth.note_off(mut s: VaSynth, note: u32) {
     }
 }
 
+pub fn VaSynth.all_notes_off(mut s: VaSynth) {
+    s.pitch_bend_semi = 0.0
+    for i in 0u64..VA_VOICES {
+        s.voices[i].active = false
+        s.voices[i].amp_env = AdsrState.idle()
+        s.voices[i].flt_env = AdsrState.idle()
+        s.voices[i].ladder.reset()
+    }
+}
+
 pub fn VaSynth.has_active_voices(s: VaSynth) -> bool {
     for i in 0u64..VA_VOICES {
         if s.voices[i].active { break true }

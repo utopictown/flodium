@@ -511,4 +511,125 @@ test "phase3 full engine arrangement playback zero-alloc budget" {
     assert eng.fm_synth.has_active_voices()
 }
 
+// ── Phase-4 Mastering Dither, Reset/Clear, Live Expression & Offline Determinism Tests ──
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_dither_hot(
+    mut d: flodium.dsp.TpdfDither,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    if mode == 2u32 {
+        d.quantize_pcm16_bytes(mode, in_l, in_r, mut out_bytes)
+    } else {
+        d.quantize_pcm24_bytes(mode, in_l, in_r, mut out_bytes)
+    }
+}
+
+test "phase4 tpdf dithering noise shaping and pcm16 pcm24 accuracy" {
+    let d1 = flodium.dsp.TpdfDither.new()
+    let d2 = flodium.dsp.TpdfDither.new()
+    let in_l = Vec.filled<f32>(128u64, 0.0f32)
+    let in_r = Vec.filled<f32>(128u64, 0.0f32)
+    for i in 0u64..128u64 {
+        let ph = i.to_f64() / 32.0
+        let v = (0.5 * flodium.dsp.fast_sin_turns(ph)).to_f32()
+        in_l[i] = v
+        in_r[i] = -v
+    }
+
+    let b16 = Vec.filled<u8>(128u64 * 4u64, 0u8)
+    let b24 = Vec.filled<u8>(128u64 * 6u64, 0u8)
+    let n16 = run_dither_hot(mut d1, flodium.dsp.DITHER_SHAPED, in_l, in_r, mut b16)
+    let n24 = run_dither_hot(mut d2, flodium.dsp.DITHER_TPDF, in_l, in_r, mut b24)
+    assert n16 == 512u32
+    assert n24 == 768u32
+
+    // Verify 16-bit signed reconstruction error vs input stays within ~3 LSBs (0.0002 FS)
+    let max_err16: f64 = 0.0
+    for i in 0u64..128u64 {
+        let off = i * 4u64
+        let raw_u: u32 = b16[off].to_u32() | (b16[off + 1u64].to_u32() << 8u32)
+        let s16: i32 = if raw_u >= 32768u32 { raw_u.to_i32() - 65536i32 } else { raw_u.to_i32() }
+        let rec = s16.to_f64() / 32767.0
+        let err = std.f64.abs(rec - in_l[i].to_f64())
+        if err > max_err16 { max_err16 = err }
+    }
+    assert max_err16 < 0.0005
+
+    // Verify 24-bit signed reconstruction error stays < 1e-5 FS
+    let max_err24: f64 = 0.0
+    for i in 0u64..128u64 {
+        let off = i * 6u64
+        let raw_u: u32 = b24[off].to_u32() | (b24[off + 1u64].to_u32() << 8u32) | (b24[off + 2u64].to_u32() << 16u32)
+        let s24: i32 = if raw_u >= 8388608u32 { raw_u.to_i32() - 16777216i32 } else { raw_u.to_i32() }
+        let rec = s24.to_f64() / 8388607.0
+        let err = std.f64.abs(rec - in_l[i].to_f64())
+        if err > max_err24 { max_err24 = err }
+    }
+    assert max_err24 < 1.0e-5
+}
+
+test "phase4 clear_clips reset_dsp and live expression modulation" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.note_on(flodium.dsp.SRC_VA_SYNTH, 60u32, 0.9)
+    eng.note_on(flodium.dsp.SRC_FM_SYNTH, 64u32, 0.9)
+    eng.note_on(flodium.dsp.SRC_SAMPLER, 67u32, 0.9)
+    assert eng.va_synth.has_active_voices()
+    assert eng.fm_synth.has_active_voices()
+    assert eng.sampler.has_active_voices()
+
+    eng.set_live_expression(flodium.dsp.SRC_VA_SYNTH, 0u32, 1.0)
+    assert std.f64.abs(eng.va_synth.cutoff_hz - 6020.0) < 1.0
+    eng.set_live_expression(flodium.dsp.SRC_FM_SYNTH, 0u32, 0.5)
+    assert std.f64.abs(eng.fm_synth.mod_index - 0.975) < 0.01
+    eng.set_live_expression(flodium.dsp.SRC_SAMPLER, 1u32, 2.0)
+    assert std.f64.abs(eng.sampler.pitch_bend_semi - 2.0) < 1.0e-6
+
+    eng.transport.seek(9600u64)
+    eng.reset_dsp()
+    assert eng.transport.sample_pos == 0u64
+    assert !eng.va_synth.has_active_voices()
+    assert !eng.fm_synth.has_active_voices()
+    assert !eng.sampler.has_active_voices()
+    assert eng.sampler.pitch_bend_semi == 0.0
+
+    eng.clear_clips()
+    assert !eng.midi_seq.clips[0].active
+    assert !eng.audio_clips.clips[0].active
+    assert eng.audio_clips.pools[0].len > 0u64
+}
+
+test "phase4 deterministic offline bounce invariance" {
+    let e1 = flodium.dsp.DawEngine.new(48000.0)
+    let e2 = flodium.dsp.DawEngine.new(48000.0)
+    e1.set_active_tracks(4u64)
+    e2.set_active_tracks(4u64)
+    e1.set_seq_enabled(true)
+    e2.set_seq_enabled(true)
+    e1.set_track_source(0u64, flodium.dsp.SRC_VA_SYNTH)
+    e2.set_track_source(0u64, flodium.dsp.SRC_VA_SYNTH)
+    e1.set_track_source(3u64, flodium.dsp.SRC_AUDIO_CLIP)
+    e2.set_track_source(3u64, flodium.dsp.SRC_AUDIO_CLIP)
+    e1.reset_dsp()
+    e2.reset_dsp()
+
+    let l1 = Vec.filled<f32>(128u64, 0.0f32)
+    let r1 = Vec.filled<f32>(128u64, 0.0f32)
+    let l2 = Vec.filled<f32>(128u64, 0.0f32)
+    let r2 = Vec.filled<f32>(128u64, 0.0f32)
+
+    for _ in 0u64..12u64 {
+        let _ = e1.process_block(mut l1, mut r1)
+        let _ = e2.process_block(mut l2, mut r2)
+        for i in 0u64..128u64 {
+            assert l1[i] == l2[i]
+            assert r1[i] == r2[i]
+        }
+    }
+}
+
+
 

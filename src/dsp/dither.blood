@@ -1,0 +1,169 @@
+/// Mastering TPDF Dither & 2nd-Order High-Pass Error-Feedback Noise Shaper
+/// for 16-bit and 24-bit stereo PCM offline export.
+/// Strictly zero heap allocations; deterministic fixed non-zero PRNG seeds.
+namespace flodium.dsp
+
+pub const DITHER_NONE: u32 = 0u32
+pub const DITHER_TPDF: u32 = 1u32
+pub const DITHER_SHAPED: u32 = 2u32
+
+@derive(Copy)
+pub struct TpdfDither {
+    pub rng_l: u64
+    pub rng_r: u64
+    pub err_l1: f64
+    pub err_l2: f64
+    pub err_r1: f64
+    pub err_r2: f64
+}
+
+pub fn TpdfDither.new() -> TpdfDither {
+    TpdfDither {
+        rng_l: 0x9E37_79B9_7F4A_7C15u64
+        rng_r: 0xD1B5_4A32_D192_ED03u64
+        err_l1: 0.0
+        err_l2: 0.0
+        err_r1: 0.0
+        err_r2: 0.0
+    }
+}
+
+pub fn TpdfDither.reset(mut d: TpdfDither) {
+    d.rng_l = 0x9E37_79B9_7F4A_7C15u64
+    d.rng_r = 0xD1B5_4A32_D192_ED03u64
+    d.err_l1 = 0.0
+    d.err_l2 = 0.0
+    d.err_r1 = 0.0
+    d.err_r2 = 0.0
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn lcg_uni(rng: u64) -> (u64, f64) {
+    let next = rng * 6364136223846793005u64 + 1442695040888963407u64
+    let u = (next >> 40u64).to_f64() / 16777216.0
+    (next, u)
+}
+
+@inline(always)
+priv fn quantize_one_sample(
+    x_scaled: f64,
+    mode: u32,
+    rng: u64,
+    e1: f64,
+    e2: f64,
+    min_q: f64,
+    max_q: f64,
+) -> (i32, u64, f64, f64) {
+    if mode == DITHER_NONE {
+        let qf = std.f64.clamp(std.f64.floor(x_scaled + 0.5), min_q, max_q)
+        return (qf.to_i32(), rng, 0.0, 0.0)
+    }
+    let (r1, u1) = lcg_uni(rng)
+    let (r2, u2) = lcg_uni(r1)
+    let tpdf = u1 - u2
+    if mode == DITHER_SHAPED {
+        let shaped_x = x_scaled + 1.5 * e1 - 0.5625 * e2
+        let qf = std.f64.clamp(std.f64.floor(shaped_x + tpdf + 0.5), min_q, max_q)
+        let err = std.f64.clamp(shaped_x - qf, -2.0, 2.0)
+        return (qf.to_i32(), r2, err, e1)
+    }
+    let qf = std.f64.clamp(std.f64.floor(x_scaled + tpdf + 0.5), min_q, max_q)
+    (qf.to_i32(), r2, 0.0, 0.0)
+}
+
+/// Quantizes stereo float buffers into interleaved little-endian 16-bit PCM bytes (4 bytes/frame).
+/// Returns total bytes written. Zero heap allocations.
+pub fn TpdfDither.quantize_pcm16_bytes(
+    mut d: TpdfDither,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    let min_in = if in_l.len() < in_r.len() { in_l.len() } else { in_r.len() }
+    let max_out = out_bytes.len() / 4u64
+    let frames = if min_in < max_out { min_in } else { max_out }
+
+    let rl = d.rng_l
+    let rr = d.rng_r
+    let el1 = d.err_l1
+    let el2 = d.err_l2
+    let er1 = d.err_r1
+    let er2 = d.err_r2
+
+    for i in 0u64..frames {
+        let sl = std.f64.clamp(in_l[i].to_f64(), -1.0, 1.0) * 32767.0
+        let sr = std.f64.clamp(in_r[i].to_f64(), -1.0, 1.0) * 32767.0
+
+        let (ql, nrl, nel1, nel2) = quantize_one_sample(sl, mode, rl, el1, el2, -32768.0, 32767.0)
+        let (qr, nrr, ner1, ner2) = quantize_one_sample(sr, mode, rr, er1, er2, -32768.0, 32767.0)
+        rl = nrl; el1 = nel1; el2 = nel2
+        rr = nrr; er1 = ner1; er2 = ner2
+
+        let ul: u32 = if ql < 0i32 { (65536i32 + ql).to_u32() } else { ql.to_u32() }
+        let ur: u32 = if qr < 0i32 { (65536i32 + qr).to_u32() } else { qr.to_u32() }
+        let off = i * 4u64
+        out_bytes[off] = (ul & 0xFFu32).to_u8()
+        out_bytes[off + 1u64] = ((ul >> 8u32) & 0xFFu32).to_u8()
+        out_bytes[off + 2u64] = (ur & 0xFFu32).to_u8()
+        out_bytes[off + 3u64] = ((ur >> 8u32) & 0xFFu32).to_u8()
+    }
+
+    d.rng_l = rl
+    d.rng_r = rr
+    d.err_l1 = el1
+    d.err_l2 = el2
+    d.err_r1 = er1
+    d.err_r2 = er2
+    (frames * 4u64).to_u32()
+}
+
+/// Quantizes stereo float buffers into interleaved little-endian 24-bit PCM bytes (6 bytes/frame).
+/// Returns total bytes written. Zero heap allocations.
+pub fn TpdfDither.quantize_pcm24_bytes(
+    mut d: TpdfDither,
+    mode: u32,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_bytes: [u8],
+) -> u32 {
+    let min_in = if in_l.len() < in_r.len() { in_l.len() } else { in_r.len() }
+    let max_out = out_bytes.len() / 6u64
+    let frames = if min_in < max_out { min_in } else { max_out }
+
+    let rl = d.rng_l
+    let rr = d.rng_r
+    let el1 = d.err_l1
+    let el2 = d.err_l2
+    let er1 = d.err_r1
+    let er2 = d.err_r2
+
+    for i in 0u64..frames {
+        let sl = std.f64.clamp(in_l[i].to_f64(), -1.0, 1.0) * 8388607.0
+        let sr = std.f64.clamp(in_r[i].to_f64(), -1.0, 1.0) * 8388607.0
+
+        let (ql, nrl, nel1, nel2) = quantize_one_sample(sl, mode, rl, el1, el2, -8388608.0, 8388607.0)
+        let (qr, nrr, ner1, ner2) = quantize_one_sample(sr, mode, rr, er1, er2, -8388608.0, 8388607.0)
+        rl = nrl; el1 = nel1; el2 = nel2
+        rr = nrr; er1 = ner1; er2 = ner2
+
+        let ul: u32 = if ql < 0i32 { (16777216i32 + ql).to_u32() } else { ql.to_u32() }
+        let ur: u32 = if qr < 0i32 { (16777216i32 + qr).to_u32() } else { qr.to_u32() }
+        let off = i * 6u64
+        out_bytes[off] = (ul & 0xFFu32).to_u8()
+        out_bytes[off + 1u64] = ((ul >> 8u32) & 0xFFu32).to_u8()
+        out_bytes[off + 2u64] = ((ul >> 16u32) & 0xFFu32).to_u8()
+        out_bytes[off + 3u64] = (ur & 0xFFu32).to_u8()
+        out_bytes[off + 4u64] = ((ur >> 8u32) & 0xFFu32).to_u8()
+        out_bytes[off + 5u64] = ((ur >> 16u32) & 0xFFu32).to_u8()
+    }
+
+    d.rng_l = rl
+    d.rng_r = rr
+    d.err_l1 = el1
+    d.err_l2 = el2
+    d.err_r1 = er1
+    d.err_r2 = er2
+    (frames * 6u64).to_u32()
+}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FLODIUM — Blood WASM DAW (Phase 3: Arrangement, Warp &amp; Piano Roll)</title>
+  <title>FLODIUM — Blood WASM DAW (Phase 4: OPFS, Offline Bounce &amp; Undo/Redo)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -20,6 +20,12 @@
         <button id="btn-rewind" title="Return to 1.1.1">|&lt;</button>
         <button id="btn-audio" class="primary">Play 64-Ch</button>
         <div id="clock-readout" class="clock-box">001.1.00</div>
+
+        <div class="control-group">
+          <button id="btn-undo" disabled title="Undo (Ctrl+Z)">Undo</button>
+          <button id="btn-redo" disabled title="Redo (Ctrl+Shift+Z)">Redo</button>
+          <button id="btn-save" title="Save project to OPFS / Storage (Ctrl+S)">Save</button>
+        </div>
 
         <div class="control-group">
           <button id="tog-seq" class="toggle" title="Enable Arrangement MIDI &amp; Audio Clip playback">Arrange</button>
@@ -70,10 +76,11 @@
           <button id="tab-pianoroll" class="dock-tab active">Piano Roll</button>
           <button id="tab-devices" class="dock-tab">Device Chain &amp; FX</button>
           <button id="tab-mixer" class="dock-tab">Mixer &amp; Routing (64 Ch + 8 Buses)</button>
+          <button id="tab-project" class="dock-tab">Project &amp; Export</button>
           <button id="tab-perf" class="dock-tab">Performance Gate HUD</button>
         </div>
         <div class="dock-meta">
-          <span id="dock-summary">Phase 3 · Arrangement · Warp + Crossfade · Pro Piano Roll · Auto-PDC</span>
+          <span id="dock-summary">Phase 4 · OPFS · Offline Bounce · TPDF Dither · Undo/Redo · WebMIDI</span>
           <button id="btn-collapse-dock">Hide Dock</button>
         </div>
       </div>
@@ -88,6 +95,83 @@
 
       <div id="pane-mixer" class="dock-pane">
         <div id="mixer-strips" class="mixer-scroll"></div>
+      </div>
+
+      <div id="pane-project" class="dock-pane">
+        <div class="project-grid">
+          <section class="p4-card proj-card">
+            <div class="dev-head">
+              <span class="dev-title">Project &amp; OPFS Storage</span>
+              <span id="opfs-badge" class="badge">INIT</span>
+            </div>
+            <div class="p4-row">
+              <span>Name</span>
+              <input id="proj-name" type="text" class="p4-input" value="Flodium Session" />
+              <button id="btn-opfs-save" class="primary">Save</button>
+            </div>
+            <div class="p4-row">
+              <span>Saved</span>
+              <select id="sel-opfs-projects" class="p4-select"></select>
+              <button id="btn-opfs-load">Load</button>
+            </div>
+            <div class="p4-actions">
+              <button id="btn-json-export">Export JSON</button>
+              <label class="file-btn">Import JSON<input id="inp-json-import" type="file" accept="application/json,.json" hidden /></label>
+              <label class="file-btn">Import Audio<input id="inp-audio-import" type="file" accept="audio/*" hidden /></label>
+              <button id="btn-proj-reset">New / Reset</button>
+            </div>
+          </section>
+
+          <section class="p4-card export-card">
+            <div class="dev-head">
+              <span class="dev-title">Offline Bounce &amp; MIDI Export</span>
+              <span class="badge pass">48 kHz</span>
+            </div>
+            <div class="p4-row">
+              <span>Scope</span>
+              <select id="sel-bounce-scope" class="p4-select">
+                <option value="master" selected>Master Mix</option>
+                <option value="stem:0">Stem CH 01 (VA)</option>
+                <option value="stem:1">Stem CH 02 (FM)</option>
+                <option value="stem:2">Stem CH 03 (Sampler)</option>
+                <option value="stem:3">Stem CH 04 (Audio)</option>
+                <option value="stems-all">All Stems (CH 01–04)</option>
+              </select>
+            </div>
+            <div class="p4-row">
+              <span>Len / Fmt</span>
+              <select id="sel-bounce-len">
+                <option value="8">8 Beats (2B)</option>
+                <option value="16" selected>16 Beats (4B)</option>
+                <option value="32">32 Beats (8B)</option>
+              </select>
+              <select id="sel-bounce-fmt">
+                <option value="pcm24" selected>WAV 24-bit TPDF</option>
+                <option value="pcm16">WAV 16-bit Shaped</option>
+                <option value="f32">WAV 32-bit Float</option>
+              </select>
+            </div>
+            <div class="p4-actions">
+              <button id="btn-bounce-wav" class="primary">Bounce WAV</button>
+              <button id="btn-export-midi">Export MIDI (.mid)</button>
+            </div>
+            <div class="strip-meter"><div id="bounce-bar" class="strip-meter-fill"></div></div>
+            <div id="bounce-status" class="dev-sub">Ready · Drop WAV/FLAC/MP3 on timeline to import</div>
+          </section>
+
+          <section class="p4-card hist-card">
+            <div class="dev-head">
+              <span class="dev-title">History &amp; WebMIDI I/O</span>
+              <span id="hist-count" class="badge">0 undo</span>
+            </div>
+            <ul id="hist-list" class="hist-list"></ul>
+            <div class="p4-row p4-midi-row">
+              <span id="midi-io-status" class="dev-sub">Keys / WebMIDI Ready</span>
+              <span id="midi-last-msg" class="p4-midi-msg">--</span>
+              <button id="btn-midi-panic">Panic</button>
+            </div>
+          </section>
+        </div>
       </div>
 
       <div id="pane-perf" class="dock-pane">

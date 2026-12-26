@@ -258,6 +258,21 @@ pub fn MidiSequencer.new() -> MidiSequencer {
     seq
 }
 
+pub fn MidiSequencer.clear_all(mut s: MidiSequencer) {
+    s.event_count = 0u64
+    s.rec_cursor = 0u64
+    for ci in 0u64..MAX_MIDI_CLIPS {
+        s.clips[ci].active = false
+        s.clips[ci].offset_beats = 0.0
+        for ni in 0u64..MAX_NOTES_PER_CLIP {
+            s.clips[ci].notes[ni].active = false
+        }
+        for ki in 0u64..MAX_CC_PER_CLIP {
+            s.clips[ci].ccs[ki].active = false
+        }
+    }
+}
+
 pub fn MidiSequencer.upsert_clip(
     mut s: MidiSequencer,
     clip_id: u32,

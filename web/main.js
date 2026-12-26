@@ -24,6 +24,7 @@ import {
   CMD_SET_BUS_PARAMS,
   CMD_SET_SEQ_ENABLED,
   CMD_SET_RECORD_PUNCH,
+  CMD_RESET_DSP,
   FLAG_EQ,
   FLAG_COMP,
   FLAG_REVERB,
@@ -46,6 +47,9 @@ import { FlodiumGpuRenderer } from './gpu_renderer.js';
 import { DeviceRackController } from './device_rack.js';
 import { ArrangementController } from './arrangement.js';
 import { PianoRollController } from './piano_roll.js';
+import { HistoryManager } from './history.js';
+import { ProjectStore, parseWavArrayBuffer } from './project_store.js';
+import { renderOfflineBounce, encodeMidiFile, triggerBrowserDownload } from './exporter.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,6 +65,7 @@ let workletNode = null;
 let audioInitialized = false;
 let isPlaying = false;
 let activeTracks = 64;
+let masterGain = 0.72;
 let dspFlags = FLAG_ALL;
 let bpm = 124;
 let loopEnabled = true;
@@ -74,6 +79,12 @@ const punchOutBeat = 12.0;
 let deviceRack = null;
 let arrangement = null;
 let pianoRoll = null;
+let history = null;
+const projectStore = new ProjectStore();
+let defaultSnapshot = null;
+let isApplyingSnapshot = false;
+let cachedWasmBytes = null;
+let bounceBusy = false;
 
 const BUS_NAMES = [
   'Bus 1 · Drums',
@@ -177,6 +188,7 @@ function syncAllStateToWorklet() {
   pushCommand(sabI32, CMD_SET_METRONOME, metroEnabled ? 1 : 0);
   pushCommand(sabI32, CMD_SET_AUTO_ENABLED, autoEnabled ? 1 : 0);
   pushCommand(sabI32, CMD_SET_TRACKS, activeTracks);
+  pushCommand(sabI32, CMD_SET_MASTER_GAIN, 0, masterGain);
   pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
   pushCommand(sabI32, CMD_SET_SEQ_ENABLED, seqEnabled ? 1 : 0);
   sendRecordPunch();
@@ -193,7 +205,291 @@ function syncAllStateToWorklet() {
     sendBusParams(bs);
   }
   if (deviceRack) deviceRack.syncAllToWorklet();
-  if (arrangement) arrangement.syncAllToWorklet();
+  if (arrangement) arrangement.syncAllToWorklet(true);
+}
+
+function captureProjectSnapshot() {
+  return {
+    version: 1,
+    name: ($('proj-name')?.value || 'Flodium Session').trim() || 'Flodium Session',
+    savedAt: new Date().toISOString(),
+    transport: {
+      bpm,
+      activeTracks,
+      masterGain,
+      dspFlags,
+      loopEnabled,
+      loopEnd: 16,
+      metroEnabled,
+      autoEnabled,
+      seqEnabled,
+      punchEnabled,
+      punchInBeat,
+      punchOutBeat,
+    },
+    tracks: trackStates.map((st) => ({
+      idx: st.idx,
+      mute: st.mute,
+      solo: st.solo,
+      pol: st.pol,
+      gain: st.gain,
+      pan: st.pan,
+      width: st.width,
+      outBus: st.outBus,
+      scSrc: st.scSrc,
+      latency: st.latency,
+      sendRev: st.sendRev,
+      sendPar: st.sendPar,
+    })),
+    buses: busStates.map((bs) => ({
+      idx: bs.idx,
+      name: bs.name,
+      outBus: bs.outBus,
+      gain: bs.gain,
+      mute: bs.mute,
+      latency: bs.latency,
+    })),
+    devices: deviceRack ? deviceRack.getState() : null,
+    arrangement: arrangement ? arrangement.getState() : { selectedUid: null, clips: [] },
+  };
+}
+
+function syncTransportControlsToDom() {
+  if ($('sl-bpm')) $('sl-bpm').value = String(bpm);
+  if ($('lbl-bpm')) $('lbl-bpm').textContent = String(bpm);
+  if ($('sl-tracks')) $('sl-tracks').value = String(activeTracks);
+  if ($('lbl-tracks')) $('lbl-tracks').textContent = String(activeTracks);
+  if ($('sl-gain')) $('sl-gain').value = String(Math.round(masterGain * 100));
+  if ($('lbl-gain')) $('lbl-gain').textContent = masterGain.toFixed(2);
+  if ($('tog-loop')) $('tog-loop').classList.toggle('active', loopEnabled);
+  if ($('tog-metro')) $('tog-metro').classList.toggle('active', metroEnabled);
+  if ($('tog-auto')) $('tog-auto').classList.toggle('active', autoEnabled);
+  if ($('tog-seq')) $('tog-seq').classList.toggle('active', seqEnabled);
+  if ($('tog-punch')) $('tog-punch').classList.toggle('active', punchEnabled);
+  if ($('tog-eq')) $('tog-eq').classList.toggle('active', (dspFlags & FLAG_EQ) !== 0);
+  if ($('tog-comp')) $('tog-comp').classList.toggle('active', (dspFlags & FLAG_COMP) !== 0);
+  if ($('tog-rev')) $('tog-rev').classList.toggle('active', (dspFlags & FLAG_REVERB) !== 0);
+  if ($('tog-conv')) $('tog-conv').classList.toggle('active', (dspFlags & FLAG_CONVOLVER) !== 0);
+  if ($('tog-lim')) $('tog-lim').classList.toggle('active', (dspFlags & FLAG_LIMITER) !== 0);
+}
+
+function applyProjectSnapshot(snap, syncWorklet = true) {
+  if (!snap) return;
+  isApplyingSnapshot = true;
+  try {
+    if (snap.name && $('proj-name')) $('proj-name').value = snap.name;
+    const tr = snap.transport || {};
+    if (typeof tr.bpm === 'number') bpm = tr.bpm;
+    if (typeof tr.activeTracks === 'number') activeTracks = tr.activeTracks;
+    if (typeof tr.masterGain === 'number') masterGain = tr.masterGain;
+    if (typeof tr.dspFlags === 'number') dspFlags = tr.dspFlags;
+    if (typeof tr.loopEnabled === 'boolean') loopEnabled = tr.loopEnabled;
+    if (typeof tr.metroEnabled === 'boolean') metroEnabled = tr.metroEnabled;
+    if (typeof tr.autoEnabled === 'boolean') autoEnabled = tr.autoEnabled;
+    if (typeof tr.seqEnabled === 'boolean') seqEnabled = tr.seqEnabled;
+    if (typeof tr.punchEnabled === 'boolean') punchEnabled = tr.punchEnabled;
+    syncTransportControlsToDom();
+
+    if (Array.isArray(snap.tracks)) {
+      for (const src of snap.tracks) {
+        const dst = trackStates[src.idx];
+        if (!dst) continue;
+        Object.assign(dst, {
+          mute: !!src.mute,
+          solo: !!src.solo,
+          pol: !!src.pol,
+          gain: src.gain ?? dst.gain,
+          pan: src.pan ?? dst.pan,
+          width: src.width ?? dst.width,
+          outBus: src.outBus ?? dst.outBus,
+          scSrc: src.scSrc ?? dst.scSrc,
+          latency: src.latency ?? dst.latency,
+          sendRev: src.sendRev ?? dst.sendRev,
+          sendPar: src.sendPar ?? dst.sendPar,
+        });
+      }
+    }
+    if (Array.isArray(snap.buses)) {
+      for (const src of snap.buses) {
+        const dst = busStates[src.idx];
+        if (!dst) continue;
+        Object.assign(dst, {
+          outBus: src.outBus ?? dst.outBus,
+          gain: src.gain ?? dst.gain,
+          mute: !!src.mute,
+          latency: src.latency ?? dst.latency,
+        });
+      }
+    }
+    buildMixerConsole();
+    if (deviceRack && snap.devices) deviceRack.setState(snap.devices, syncWorklet);
+    if (arrangement && snap.arrangement) arrangement.setState(snap.arrangement, syncWorklet);
+    if (pianoRoll) {
+      pianoRoll.refreshClipOptions();
+      pianoRoll.draw(isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats);
+    }
+    if (syncWorklet) syncAllStateToWorklet();
+  } finally {
+    isApplyingSnapshot = false;
+  }
+}
+
+function updateHistoryUi() {
+  if (!history) return;
+  const btnU = $('btn-undo');
+  const btnR = $('btn-redo');
+  if (btnU) {
+    btnU.disabled = !history.canUndo();
+    btnU.title = history.canUndo() ? `Undo: ${history.getUndoLabel()} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
+  }
+  if (btnR) {
+    btnR.disabled = !history.canRedo();
+    btnR.title = history.canRedo() ? `Redo: ${history.getRedoLabel()} (Ctrl+Shift+Z)` : 'Redo (Ctrl+Shift+Z)';
+  }
+  if ($('hist-count')) {
+    $('hist-count').textContent = `${history.undoStack.length} undo · ${history.redoStack.length} redo`;
+  }
+  const ul = $('hist-list');
+  if (ul) {
+    ul.innerHTML = history.getRecentLog(6).map((item) =>
+      `<li class="${item.isCurrent ? 'current' : ''}"><span>${item.label}</span><span>${item.isCurrent ? 'HEAD' : ''}</span></li>`
+    ).join('');
+  }
+}
+
+function commitHistory(label, coalesceKey = null) {
+  if (!history || isApplyingSnapshot) return;
+  history.commit(label, captureProjectSnapshot(), coalesceKey);
+  updateHistoryUi();
+}
+
+function doUndo() {
+  if (!history || !history.canUndo()) return;
+  const snap = history.undo();
+  if (snap) applyProjectSnapshot(snap, true);
+  updateHistoryUi();
+}
+
+function doRedo() {
+  if (!history || !history.canRedo()) return;
+  const snap = history.redo();
+  if (snap) applyProjectSnapshot(snap, true);
+  updateHistoryUi();
+}
+
+async function refreshProjectList(selectedName = null) {
+  const names = await projectStore.listProjects();
+  const sel = $('sel-opfs-projects');
+  if (!sel) return names;
+  if (names.length === 0) {
+    sel.innerHTML = '<option value="">(no saved projects)</option>';
+    return names;
+  }
+  sel.innerHTML = names.map((n) =>
+    `<option value="${n.replace(/"/g, '&quot;')}" ${n === selectedName ? 'selected' : ''}>${n}</option>`
+  ).join('');
+  return names;
+}
+
+async function saveCurrentProject() {
+  const name = ($('proj-name')?.value || 'Flodium Session').trim() || 'Flodium Session';
+  const res = await projectStore.saveProject(name, captureProjectSnapshot());
+  await refreshProjectList(res.name);
+  if ($('bounce-status')) $('bounce-status').textContent = `Saved "${res.name}" to ${res.backend}`;
+}
+
+async function loadProjectByName(name) {
+  if (!name) return;
+  const snap = await projectStore.loadProject(name);
+  applyProjectSnapshot(snap, true);
+  if (history) history.reset(captureProjectSnapshot(), `Loaded ${snap.name || name}`);
+  updateHistoryUi();
+  if ($('bounce-status')) $('bounce-status').textContent = `Loaded "${snap.name || name}" from ${projectStore.backend}`;
+}
+
+async function importAudioFile(file) {
+  if (!file) return;
+  const raw = await file.arrayBuffer();
+  let decoded = null;
+  try {
+    decoded = parseWavArrayBuffer(raw);
+  } catch {
+    if (audioCtx) {
+      const ab = await audioCtx.decodeAudioData(raw.slice(0));
+      decoded = {
+        left: new Float32Array(ab.getChannelData(0)),
+        right: new Float32Array(ab.numberOfChannels > 1 ? ab.getChannelData(1) : ab.getChannelData(0)),
+        frames: ab.length,
+        sampleRate: ab.sampleRate,
+      };
+    } else {
+      throw new Error('Only PCM/Float WAV can decode before Audio starts (click Play or use WAV)');
+    }
+  }
+  const selClip = arrangement ? arrangement.getSelectedClip() : null;
+  const poolId = selClip && selClip.kind === 'audio' ? selClip.poolId : 0;
+  await projectStore.saveAudioPool(poolId, decoded.left, decoded.right, { name: file.name, sampleRate: decoded.sampleRate });
+  if (workletNode) {
+    const lCopy = new Float32Array(decoded.left.subarray(0, Math.min(48000, decoded.left.length)));
+    const rCopy = new Float32Array(decoded.right.subarray(0, Math.min(48000, decoded.right.length)));
+    workletNode.port.postMessage({ type: 'load_audio_pool', poolId, left: lCopy, right: rCopy }, [lCopy.buffer, rCopy.buffer]);
+  }
+  if (arrangement) {
+    arrangement.addOrUpdateAudioPoolClip(poolId, file.name.replace(/\.[^.]+$/, ''));
+  }
+  if ($('bounce-status')) {
+    $('bounce-status').textContent = `Imported ${file.name} (${decoded.frames} frames) → Pool ${poolId + 1}`;
+  }
+}
+
+async function runBounceExport() {
+  if (bounceBusy) return;
+  bounceBusy = true;
+  const btn = $('btn-bounce-wav');
+  const statusEl = $('bounce-status');
+  const barEl = $('bounce-bar');
+  try {
+    btn.disabled = true;
+    statusEl.textContent = 'Fetching WASM module…';
+    if (!cachedWasmBytes) {
+      const resp = await fetch('/dist/flodium_dsp.wasm');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching WASM`);
+      cachedWasmBytes = await resp.arrayBuffer();
+    }
+    const scopeSel = $('sel-bounce-scope').value;
+    const lenBeats = Number($('sel-bounce-len').value) || 16;
+    const fmt = $('sel-bounce-fmt').value || 'pcm24';
+    const proj = captureProjectSnapshot();
+    const scopes = scopeSel === 'stems-all' ? ['stem:0', 'stem:1', 'stem:2', 'stem:3'] : [scopeSel];
+
+    let lastRes = null;
+    for (let si = 0; si < scopes.length; si++) {
+      const sc = scopes[si];
+      lastRes = await renderOfflineBounce({
+        wasmBytes: cachedWasmBytes,
+        project: proj,
+        scope: sc,
+        lengthBeats: lenBeats,
+        format: fmt,
+        customPools: projectStore.getLoadedPoolsMap(),
+        onProgress: (p) => {
+          const pct = ((si + p) / scopes.length) * 100;
+          barEl.style.width = `${pct.toFixed(1)}%`;
+          statusEl.textContent = `Rendering ${sc} (${fmt}) ${pct.toFixed(0)}%…`;
+        },
+      });
+      triggerBrowserDownload(lastRes.wavBytes, lastRes.filename, 'audio/wav');
+    }
+    if (lastRes) {
+      statusEl.textContent = `Done ${scopes.length > 1 ? '4 stems' : lastRes.filename} · ${lastRes.rtSpeed.toFixed(1)}x RT · ${lastRes.lufs.toFixed(1)} LUFS · ${lastRes.truePeakDb === -Infinity ? '-inf' : lastRes.truePeakDb.toFixed(1)} dBTP · ${lastRes.heapDelta} B`;
+    }
+  } catch (err) {
+    statusEl.textContent = `Bounce error: ${err.message || err}`;
+    console.error(err);
+  } finally {
+    btn.disabled = false;
+    bounceBusy = false;
+  }
 }
 
 async function initAudioGraph() {
@@ -215,6 +511,7 @@ async function initAudioGraph() {
     audioCtx.audioWorklet.addModule('/worklet.js'),
   ]);
   const wasmBytes = await wasmResp.arrayBuffer();
+  cachedWasmBytes = wasmBytes;
   const wasmModule = await WebAssembly.compile(wasmBytes);
 
   workletNode = new AudioWorkletNode(audioCtx, 'flodium-dsp-processor', {
@@ -527,11 +824,37 @@ function setupUiControls() {
   $('btn-split').addEventListener('click', doSplit);
 
   window.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.code === 'KeyZ' && !e.shiftKey) {
+      e.preventDefault();
+      doUndo();
+      return;
+    }
+    if (mod && ((e.code === 'KeyZ' && e.shiftKey) || e.code === 'KeyY')) {
+      e.preventDefault();
+      doRedo();
+      return;
+    }
+    if (mod && e.code === 'KeyS') {
+      e.preventDefault();
+      saveCurrentProject().catch((err) => {
+        if ($('bounce-status')) $('bounce-status').textContent = `Save error: ${err.message || err}`;
+      });
+      return;
+    }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.code === 'KeyS' && e.shiftKey) {
       e.preventDefault();
       doSplit();
     }
+  });
+
+  $('btn-undo').addEventListener('click', doUndo);
+  $('btn-redo').addEventListener('click', doRedo);
+  $('btn-save').addEventListener('click', () => {
+    saveCurrentProject().catch((err) => {
+      if ($('bounce-status')) $('bounce-status').textContent = `Save error: ${err.message || err}`;
+    });
   });
 
   $('btn-reset').addEventListener('click', () => {
@@ -542,6 +865,7 @@ function setupUiControls() {
     bpm = Number(e.target.value);
     $('lbl-bpm').textContent = String(bpm);
     if (sabI32) pushCommand(sabI32, CMD_SET_BPM, 0, bpm);
+    commitHistory(`BPM ${bpm}`, 'bpm');
   });
 
   $('tog-loop').addEventListener('click', (e) => {
@@ -549,6 +873,7 @@ function setupUiControls() {
     e.target.classList.toggle('active', loopEnabled);
     if (sabI32) pushCommand(sabI32, CMD_SET_LOOP, loopEnabled ? 1 : 0, 0, 16);
     if (arrangement) arrangement.syncOverlay();
+    commitHistory(loopEnabled ? 'Loop ON' : 'Loop OFF');
   });
 
   $('tog-metro').addEventListener('click', (e) => {
@@ -567,12 +892,14 @@ function setupUiControls() {
     activeTracks = Number(e.target.value);
     $('lbl-tracks').textContent = String(activeTracks);
     if (sabI32) pushCommand(sabI32, CMD_SET_TRACKS, activeTracks);
+    commitHistory(`Tracks ${activeTracks}`, 'active_tracks');
   });
 
   $('sl-gain').addEventListener('input', (e) => {
-    const g = Number(e.target.value) / 100.0;
-    $('lbl-gain').textContent = g.toFixed(2);
-    if (sabI32) pushCommand(sabI32, CMD_SET_MASTER_GAIN, 0, g);
+    masterGain = Number(e.target.value) / 100.0;
+    $('lbl-gain').textContent = masterGain.toFixed(2);
+    if (sabI32) pushCommand(sabI32, CMD_SET_MASTER_GAIN, 0, masterGain);
+    commitHistory(`Out ${masterGain.toFixed(2)}`, 'master_gain');
   });
 
   const bindFlag = (id, bit) => {
@@ -589,6 +916,7 @@ function setupUiControls() {
         }
       }
       if (sabI32) pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
+      commitHistory(`FX Flags ${dspFlags}`);
     });
   };
   bindFlag('tog-eq', FLAG_EQ);
@@ -603,9 +931,105 @@ function setupUiControls() {
     renderer.rebuildStaticScene(k * 1000);
   });
 
+  // Phase-4 Project / OPFS / Export / MIDI Panic bindings
+  $('btn-opfs-save').addEventListener('click', () => {
+    saveCurrentProject().catch((err) => {
+      $('bounce-status').textContent = `Save error: ${err.message || err}`;
+    });
+  });
+
+  $('btn-opfs-load').addEventListener('click', () => {
+    const name = $('sel-opfs-projects').value;
+    if (!name) return;
+    loadProjectByName(name).catch((err) => {
+      $('bounce-status').textContent = `Load error: ${err.message || err}`;
+    });
+  });
+
+  $('btn-json-export').addEventListener('click', () => {
+    const snap = captureProjectSnapshot();
+    const json = projectStore.exportProjectJson(snap);
+    const slug = snap.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'flodium_session';
+    triggerBrowserDownload(new TextEncoder().encode(json), `${slug}.flodium.json`, 'application/json');
+    $('bounce-status').textContent = `Exported ${slug}.flodium.json`;
+  });
+
+  $('inp-json-import').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const snap = projectStore.importProjectJson(await file.text());
+      applyProjectSnapshot(snap, true);
+      if (history) history.reset(captureProjectSnapshot(), `Imported ${snap.name || file.name}`);
+      updateHistoryUi();
+      $('bounce-status').textContent = `Imported ${file.name}`;
+    } catch (err) {
+      $('bounce-status').textContent = `JSON import error: ${err.message || err}`;
+    }
+  });
+
+  $('inp-audio-import').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      await importAudioFile(file);
+    } catch (err) {
+      $('bounce-status').textContent = `Audio import error: ${err.message || err}`;
+    }
+  });
+
+  $('btn-proj-reset').addEventListener('click', () => {
+    if (!defaultSnapshot) return;
+    applyProjectSnapshot(defaultSnapshot, true);
+    if (history) history.reset(captureProjectSnapshot(), 'Reset Project');
+    updateHistoryUi();
+    $('bounce-status').textContent = 'Reset to seeded Flodium Session';
+  });
+
+  $('btn-bounce-wav').addEventListener('click', () => {
+    runBounceExport();
+  });
+
+  $('btn-export-midi').addEventListener('click', () => {
+    const snap = captureProjectSnapshot();
+    const midiBytes = encodeMidiFile(snap);
+    const slug = snap.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'flodium_session';
+    triggerBrowserDownload(midiBytes, `${slug}.mid`, 'audio/midi');
+    $('bounce-status').textContent = `Exported ${slug}.mid (${midiBytes.byteLength} bytes, SMF1 480 PPQ)`;
+  });
+
+  $('btn-midi-panic').addEventListener('click', () => {
+    if (sabI32) pushCommand8(sabI32, CMD_RESET_DSP);
+    if ($('midi-last-msg')) $('midi-last-msg').textContent = 'All Notes Off';
+    if ($('bounce-status')) $('bounce-status').textContent = 'DSP Reset / MIDI Panic sent';
+  });
+
+  // Drag-and-drop audio import on arrangement viewport
+  const vp = document.querySelector('.viewport-wrap');
+  if (vp) {
+    vp.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      vp.classList.add('drag-over');
+    });
+    vp.addEventListener('dragleave', () => vp.classList.remove('drag-over'));
+    vp.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      vp.classList.remove('drag-over');
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      try {
+        await importAudioFile(file);
+      } catch (err) {
+        $('bounce-status').textContent = `Drop import error: ${err.message || err}`;
+      }
+    });
+  }
+
   // Collapsible Ableton/Bitwig Bottom Dock Tabs
-  const tabs = ['tab-pianoroll', 'tab-devices', 'tab-mixer', 'tab-perf'];
-  const panes = ['pane-pianoroll', 'pane-devices', 'pane-mixer', 'pane-perf'];
+  const tabs = ['tab-pianoroll', 'tab-devices', 'tab-mixer', 'tab-project', 'tab-perf'];
+  const panes = ['pane-pianoroll', 'pane-devices', 'pane-mixer', 'pane-project', 'pane-perf'];
   const activateTab = (tabId, paneId) => {
     for (const id of tabs) $(id).classList.toggle('active', id === tabId);
     for (const id of panes) $(id).classList.toggle('active', id === paneId);
@@ -616,6 +1040,7 @@ function setupUiControls() {
   $('tab-pianoroll').addEventListener('click', () => activateTab('tab-pianoroll', 'pane-pianoroll'));
   $('tab-devices').addEventListener('click', () => activateTab('tab-devices', 'pane-devices'));
   $('tab-mixer').addEventListener('click', () => activateTab('tab-mixer', 'pane-mixer'));
+  $('tab-project').addEventListener('click', () => activateTab('tab-project', 'pane-project'));
   $('tab-perf').addEventListener('click', () => activateTab('tab-perf', 'pane-perf'));
 
   $('btn-collapse-dock').addEventListener('click', () => {
@@ -757,6 +1182,12 @@ async function boot() {
         $('tog-conv').classList.toggle('active', (dspFlags & bit) !== 0);
       }
       if (sabI32) pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
+      commitHistory(`FX Flags ${dspFlags}`);
+    },
+    onStateMutated: (label, key) => commitHistory(label, key),
+    onMidiEvent: (summary, isStatus = false) => {
+      if (isStatus && $('midi-io-status')) $('midi-io-status').textContent = summary;
+      else if ($('midi-last-msg')) $('midi-last-msg').textContent = summary;
     },
   });
 
@@ -785,6 +1216,7 @@ async function boot() {
         else pianoRoll.draw(isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats);
       }
     },
+    onStateMutated: (label, key) => commitHistory(label, key),
   });
 
   pianoRoll = new PianoRollController($('piano-roll'), {
@@ -793,6 +1225,19 @@ async function boot() {
     onClipsChanged: () => {
       if (arrangement) arrangement.syncOverlay();
     },
+    onStateMutated: (label, key) => commitHistory(label, key),
+  });
+
+  defaultSnapshot = captureProjectSnapshot();
+  history = new HistoryManager(defaultSnapshot, 100);
+  updateHistoryUi();
+
+  projectStore.init().then(({ backend }) => {
+    setBadge($('opfs-badge'), backend, backend === 'OPFS' ? 'pass' : 'warn');
+    refreshProjectList();
+  }).catch(() => {
+    setBadge($('opfs-badge'), 'LocalStorage', 'warn');
+    refreshProjectList();
   });
 
   try {

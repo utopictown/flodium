@@ -39,18 +39,32 @@ A pro web-based DAW built in **Blood** (`wasm32-unknown-unknown` SIMD128 + `Audi
   - **24-Voice VA + FM + Sampler + Convolver + FFT:** `20.45%` CPU (`545.4 µs` mean, **4.9x real-time**, `0 B` heap growth)
   - **Phase 3 Arrange + Warp + FX (VA/FM/Sampler/Warped AudioClip + Convolver + FFT):** `21.35%` CPU (`569.4 µs` mean, `939.9 µs` P99, `0/1500` xruns, **4.7x real-time**, `0 B` heap growth)
 
+### Phase 4 — OPFS Persistence, Offline Bounce (WAV/Stems/MIDI), Undo/Redo & WebMIDI Polish (Passed)
+- **Mastering TPDF Dither & Noise Shaper ([src/dsp/dither.blood](src/dsp/dither.blood)):** Zero-allocation, deterministic 2-sample triangular PDF dither with optional 2nd-order high-pass error-feedback noise shaping for stereo 16-bit (`DITHER_SHAPED`) and 24-bit (`DITHER_TPDF`) little-endian PCM export (`flodium_engine_quantize_pcm16`, `flodium_engine_quantize_pcm24`).
+- **Engine Reset, Clear & Live Expression ([src/dsp/engine.blood](src/dsp/engine.blood), [src/lib.blood](src/lib.blood)):** Added `all_notes_off` on VA/FM/Sampler, `clear_all` on MIDI/Audio clip banks, `flodium_engine_clear_clips`, `flodium_engine_reset_dsp`, and `flodium_engine_set_live_expression` (real-time WebMIDI CC1 Mod & 14-bit Pitch Bend).
+- **Command-Pattern Undo/Redo ([web/history.js](web/history.js)):** Bounded 100-step deep-cloned snapshot history with `350 ms` rapid-edit coalescing (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`/`Y`, topbar `Undo`/`Redo`, and live History log card).
+- **OPFS Persistence & Pure-JS WAV Import ([web/project_store.js](web/project_store.js)):** Saves/loads `version: 1` project JSON and stereo `Float32` audio pools under OPFS `/flodium/{projects,audio}` with graceful `localStorage` fallback, JSON export/import, drag-and-drop audio import onto the timeline, and built-in PCM16/PCM24/Float32 RIFF WAV decoding.
+- **Faster-Than-Realtime Offline Bounce & MIDI Export ([web/exporter.js](web/exporter.js)):** Isolated headless WASM bounce engine supporting Master Mix and per-track Stems (`CH 01–04`) in 24-bit TPDF WAV, 16-bit Shaped WAV, or 32-bit Float WAV, plus spec-compliant SMF Format 1 `.mid` export (`480 PPQ`).
+- **Verified Phase-4 Gates (`226.4 KiB` WASM, `0` host imports, `18/18` Blood tests, `0` lint findings):**
+  - **64ch FULL GATE:** `23.79%` CPU (`634.4 µs`, `1012.4 µs` P99, `0/10000` xruns, **4.2x real-time**, `0 B` heap growth)
+  - **64ch + True-Stereo Convolver IR + FFT:** `28.54%` CPU (`761.0 µs`, `0/2000` xruns, **3.5x real-time**, `0 B` heap growth)
+  - **Phase 3 Arrange + Warp + FX:** `21.14%` CPU (`563.9 µs`, `0/1500` xruns, **4.7x real-time**, `0 B` heap growth)
+  - **Offline Master Bounce (`bench/phase4_verify.mjs`):** 24-bit TPDF **`6.0x` RT**, 16-bit Shaped **`6.6x` RT**, 32-bit Float **`6.4x` RT** (`0 B` heap growth, `peak=0.3728`, `lufs=-34.4`)
+  - **Offline Stems (`CH 01–04`):** VA **`8.8x` RT**, FM **`6.9x` RT**, Sampler **`8.0x` RT**, Audio Warp **`8.2x` RT** (`0 B` heap growth)
+  - **SMF Format 1 MIDI Export:** Valid `MThd` header, 4 tracks (`tempo` + 3 MIDI clips), `480 PPQ` (`309 bytes`)
+
 ## Build, Test, Benchmark & Run
 
 ```sh
-# 1. Run Blood zero-allocation @budget, PDC, DAG, FFT, Convolver, VA/FM/Sampler, MIDI/Warp & audition tests
+# 1. Run Blood zero-allocation @budget, PDC, DAG, FFT, Convolver, VA/FM/Sampler, MIDI/Warp, Dither & Determinism tests
 blood test && blood check && blood lint
 
 # 2. Build freestanding WASM SIMD128 DSP module
 mkdir -p dist
 blood build flodium.root --emit cdylib --target wasm32-unknown-unknown --opt 3 -o dist/flodium_dsp.wasm
 
-# 3. Run the V8 WASM SIMD128 benchmark gate
-node bench/wasm_bench.mjs
+# 3. Run the V8 WASM SIMD128 benchmark gate & Phase-4 offline bounce/MIDI/history verifier
+node bench/wasm_bench.mjs && node bench/phase4_verify.mjs
 
 # 4. Run the COOP/COEP-isolated browser app
 node web/server.mjs
