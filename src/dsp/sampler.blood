@@ -1,0 +1,288 @@
+/// 8-Voice Polyphonic Stereo Sampler with 4-point Catmull-Rom Cubic Interpolation,
+/// Seamless Loop Wrapping, Per-Voice Stereo ZDF Low-Pass Filter, and ADSR.
+///
+/// Ships with 4 built-in studio synthesized multi-harmonic presets and accepts
+/// arbitrary user-uploaded stereo PCM buffers via `load_pcm`.
+namespace flodium.dsp
+
+pub const SAMPLER_VOICES: u64 = 8u64
+pub const SAMPLER_MAX_FRAMES: u64 = 48000u64
+
+pub struct SamplerVoice {
+    pub active: bool
+    pub note: u32
+    pub age: u64
+    pub vel: f64
+    pub pos: f64
+    pub rate: f64
+    pub amp_env: AdsrState
+    pub flt: StereoZdfBand
+}
+
+pub fn SamplerVoice.idle() -> SamplerVoice {
+    SamplerVoice {
+        active: false
+        note: 60u32
+        age: 0u64
+        vel: 0.0
+        pos: 0.0
+        rate: 1.0
+        amp_env: AdsrState.idle()
+        flt: StereoZdfBand.bypass()
+    }
+}
+
+pub struct StereoSampler {
+    pub sample_rate: f64
+    pub age_counter: u64
+    pub preset: u32
+    pub pcm_l: Vec<f32>
+    pub pcm_r: Vec<f32>
+    pub pcm_len: u64
+    pub root_note: u32
+    pub loop_enabled: bool
+    pub loop_start: u64
+    pub loop_end: u64
+    pub cutoff_hz: f64
+    pub resonance: f64
+    pub amp_a: f64
+    pub amp_d: f64
+    pub amp_s: f64
+    pub amp_r: f64
+    pub gain: f64
+    pub voices: Vec<SamplerVoice>
+}
+
+pub fn StereoSampler.new(sample_rate: f64) -> StereoSampler {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let voices = Vec.with_capacity<SamplerVoice>(SAMPLER_VOICES)
+    for _ in 0u64..SAMPLER_VOICES {
+        voices.push(SamplerVoice.idle())
+    }
+    let s = StereoSampler {
+        sample_rate: sr
+        age_counter: 1u64
+        preset: 0u32
+        pcm_l: Vec.filled<f32>(SAMPLER_MAX_FRAMES, 0.0f32)
+        pcm_r: Vec.filled<f32>(SAMPLER_MAX_FRAMES, 0.0f32)
+        pcm_len: 0u64
+        root_note: 60u32
+        loop_enabled: false
+        loop_start: 0u64
+        loop_end: 0u64
+        cutoff_hz: 12000.0
+        resonance: 0.707
+        amp_a: 0.004
+        amp_d: 0.35
+        amp_s: 0.85
+        amp_r: 0.25
+        gain: 0.45
+        voices
+    }
+    s.load_preset(0u32)
+    s
+}
+
+pub fn StereoSampler.load_pcm(
+    mut s: StereoSampler,
+    root_note: u32,
+    loop_start: u64,
+    loop_end: u64,
+    src_l: [f32],
+    src_r: [f32],
+) {
+    let max_in = if src_l.len() < src_r.len() { src_l.len() } else { src_r.len() }
+    let n = if max_in > SAMPLER_MAX_FRAMES { SAMPLER_MAX_FRAMES } else { max_in }
+    for i in 0u64..n {
+        s.pcm_l[i] = src_l[i]
+        s.pcm_r[i] = src_r[i]
+    }
+    s.pcm_len = n
+    s.root_note = root_note
+    if loop_end > loop_start && loop_end <= n {
+        s.loop_enabled = true
+        s.loop_start = loop_start
+        s.loop_end = loop_end
+    } else {
+        s.loop_enabled = false
+        s.loop_start = 0u64
+        s.loop_end = n
+    }
+}
+
+/// Synthesizes rich studio preset samples into `pcm_l` / `pcm_r`:
+///   0: Acoustic Piano   1: Warm Rhodes   2: 808 Sub Bass   3: Studio Perc Hit
+@overflow(wrap)
+pub fn StereoSampler.load_preset(mut s: StereoSampler, preset: u32) {
+    let p = preset % 4u32
+    s.preset = p
+    let sr = s.sample_rate
+    let n: u64 = if p == 3u32 { 16000u64 } else { 36000u64 }
+    s.pcm_len = n
+    s.root_note = if p == 2u32 { 36u32 } else { 60u32 }
+    s.loop_enabled = false
+    s.loop_start = 0u64
+    s.loop_end = n
+
+    let rng: u64 = 0xD1B5_4A32_D192_ED03u64
+    for i in 0u64..n {
+        let t = i.to_f64() / sr
+        let l: f64 = 0.0
+        let r: f64 = 0.0
+        if p == 0u32 {
+            // Acoustic Piano (inharmonic overtones + stereo detune)
+            let f0 = 261.6256
+            let e1 = std.f64.exp(-t * 3.8)
+            let e2 = std.f64.exp(-t * 7.2)
+            let e3 = std.f64.exp(-t * 12.0)
+            l = 0.55 * fast_sin_turns(f0 * t) * e1
+              + 0.25 * fast_sin_turns(f0 * 2.001 * t) * e2
+              + 0.14 * fast_sin_turns(f0 * 3.004 * t) * e3
+              + 0.07 * fast_sin_turns(f0 * 4.009 * t) * e3
+            r = 0.55 * fast_sin_turns((f0 + 0.35) * t) * e1
+              + 0.25 * fast_sin_turns((f0 * 2.002 + 0.5) * t) * e2
+              + 0.14 * fast_sin_turns((f0 * 3.003) * t) * e3
+              + 0.07 * fast_sin_turns((f0 * 4.008) * t) * e3
+        } else if p == 1u32 {
+            // Warm Rhodes with subtle stereo tremolo
+            let f0 = 261.6256
+            let e = std.f64.exp(-t * 2.6)
+            let tine = fast_sin_turns(f0 * 7.0 * t) * std.f64.exp(-t * 18.0) * 0.16
+            let body = fast_sin_turns(f0 * t) * 0.65 + fast_sin_turns(f0 * 2.0 * t) * 0.18
+            let pan_l = 0.85 + 0.15 * fast_sin_turns(t * 3.5)
+            let pan_r = 0.85 - 0.15 * fast_sin_turns(t * 3.5)
+            l = (body + tine) * e * pan_l
+            r = (body + tine) * e * pan_r
+        } else if p == 2u32 {
+            // Punchy 808 Sub Bass (pitch-drop transient -> sustained warm sine)
+            let f_drop = 65.41 + 140.0 * std.f64.exp(-t * 38.0)
+            let env = std.f64.exp(-t * 2.8)
+            let y = soft_clip(fast_sin_turns(f_drop * t) * 1.45) * env
+            l = y
+            r = y
+        } else {
+            // Studio Perc Hit (pitched body + filtered noise burst)
+            rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+            let nz = ((rng >> 40u64).to_f64() / 8388608.0) - 1.0
+            let body = fast_sin_turns((180.0 + 220.0 * std.f64.exp(-t * 50.0)) * t) * std.f64.exp(-t * 22.0)
+            let snap = nz * std.f64.exp(-t * 48.0) * 0.65
+            l = (body + snap) * 0.85
+            r = (body + snap * 0.92) * 0.85
+        }
+        let fade = if i < 64u64 { i.to_f64() / 64.0 } else { 1.0 }
+        s.pcm_l[i] = (l * fade).to_f32()
+        s.pcm_r[i] = (r * fade).to_f32()
+    }
+}
+
+pub fn StereoSampler.set_param(mut s: StereoSampler, id: u32, val: f64) {
+    if id == 0u32 { s.cutoff_hz = std.f64.clamp(val, 80.0, 18000.0) }
+    else if id == 1u32 { s.resonance = std.f64.clamp(val, 0.35, 6.0) }
+    else if id == 2u32 { s.loop_enabled = val > 0.5 }
+    else if id == 3u32 { s.amp_a = std.f64.clamp(val, 0.001, 2.5) }
+    else if id == 4u32 { s.amp_r = std.f64.clamp(val, 0.01, 3.5) }
+}
+
+pub fn StereoSampler.note_on(mut s: StereoSampler, note: u32, velocity: f64) {
+    if s.pcm_len < 4u64 {
+        return
+    }
+    let pick: u64 = 0u64
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0u64..SAMPLER_VOICES {
+        if !s.voices[i].active {
+            pick = i
+            break
+        }
+        if s.voices[i].age < oldest {
+            oldest = s.voices[i].age
+            pick = i
+        }
+    }
+    s.age_counter += 1u64
+    let semi_diff = note.to_f64() - s.root_note.to_f64()
+    s.voices[pick].active = true
+    s.voices[pick].note = note
+    s.voices[pick].age = s.age_counter
+    s.voices[pick].vel = std.f64.clamp(velocity, 0.05, 1.0)
+    s.voices[pick].pos = 0.0
+    s.voices[pick].rate = std.f64.pow(2.0, semi_diff / 12.0)
+    s.voices[pick].flt.reset()
+    s.voices[pick].flt.set_params(.LowPass, s.cutoff_hz, s.resonance, 0.0, s.sample_rate)
+    s.voices[pick].amp_env.trigger()
+}
+
+pub fn StereoSampler.note_off(mut s: StereoSampler, note: u32) {
+    for i in 0u64..SAMPLER_VOICES {
+        if s.voices[i].active && s.voices[i].note == note {
+            s.voices[i].amp_env.release()
+        }
+    }
+}
+
+pub fn StereoSampler.has_active_voices(s: StereoSampler) -> bool {
+    for i in 0u64..SAMPLER_VOICES {
+        if s.voices[i].active { break true }
+    } else {
+        false
+    }
+}
+
+pub fn StereoSampler.process_block(mut s: StereoSampler, mut out: [simd<f64, 2>]) {
+    let n = out.len()
+    let z = std.simd.f64x2.splat(0.0)
+    for i in 0u64..n {
+        out[i] = z
+    }
+    let plen = s.pcm_len
+    if plen < 4u64 {
+        return
+    }
+    let sr = s.sample_rate
+    let max_pos = (plen - 1u64).to_f64()
+
+    for v_idx in 0u64..SAMPLER_VOICES {
+        if !s.voices[v_idx].active {
+            continue
+        }
+        s.voices[v_idx].flt.set_params(.LowPass, s.cutoff_hz, s.resonance, 0.0, sr)
+        let pos = s.voices[v_idx].pos
+        let rate = s.voices[v_idx].rate
+        let v_gain = s.voices[v_idx].vel * s.gain
+
+        for i in 0u64..n {
+            let env = s.voices[v_idx].amp_env.tick(s.amp_a, s.amp_d, s.amp_s, s.amp_r, sr)
+            if s.voices[v_idx].amp_env.stage == .Idle {
+                s.voices[v_idx].active = false
+                break
+            }
+
+            if pos >= max_pos {
+                if s.loop_enabled && s.loop_end > s.loop_start + 4u64 {
+                    let span = (s.loop_end - s.loop_start).to_f64()
+                    pos = s.loop_start.to_f64() + std.f64.rem_euclid(pos - s.loop_start.to_f64(), span)
+                } else {
+                    s.voices[v_idx].active = false
+                    break
+                }
+            }
+
+            let idx = std.f64.floor(pos).to_u64()
+            let frac = pos - idx.to_f64()
+            let i0 = if idx > 0u64 { idx - 1u64 } else { 0u64 }
+            let i1 = if idx < plen { idx } else { plen - 1u64 }
+            let i2 = if idx + 1u64 < plen { idx + 1u64 } else { plen - 1u64 }
+            let i3 = if idx + 2u64 < plen { idx + 2u64 } else { plen - 1u64 }
+
+            let sl = hermite4(s.pcm_l[i0].to_f64(), s.pcm_l[i1].to_f64(), s.pcm_l[i2].to_f64(), s.pcm_l[i3].to_f64(), frac)
+            let sr_s = hermite4(s.pcm_r[i0].to_f64(), s.pcm_r[i1].to_f64(), s.pcm_r[i2].to_f64(), s.pcm_r[i3].to_f64(), frac)
+
+            let raw = std.simd.f64x2.from_array([sl, sr_s])
+            let filtered = s.voices[v_idx].flt.tick(raw)
+            out[i] = std.simd.f64x2.add(out[i], std.simd.f64x2.mul(filtered, std.simd.f64x2.splat(env * v_gain)))
+            pos += rate
+        }
+
+        s.voices[v_idx].pos = pos
+    }
+}

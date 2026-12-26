@@ -1,4 +1,8 @@
-/// Flodium Phase-1 Pro DAW Engine (64 Stereo Tracks + 8 Group/Return Buses + Master):
+/// Flodium Phase-2 Pro DAW Engine (64 Stereo Tracks + 8 Group/Return Buses + Master):
+///   - Built-in Polyphonic Instruments: 2x ZDF VA Synth, 4-Op DX FM Synth, Stereo Sampler
+///   - Zero-Latency True-Stereo Uniform Partitioned-FFT Convolution Reverb (Bus 6)
+///   - Live 64-bin Log-Frequency Radix-2 FFT Master Spectrum Analyzer
+///   - Live Synth/Sampler Audition even while Transport is stopped
 ///   - Sample-accurate Transport with mid-block loop splitting & synthesized metronome
 ///   - Sample-accurate Automation Bank (O(1) amortized playback cursor, 0 alloc)
 ///   - Topological DAG Audio Router with cycle rejection & Automatic Plugin Delay Compensation (PDC)
@@ -18,8 +22,15 @@ pub const FLAG_COMP: u32 = 2u32
 pub const FLAG_REVERB: u32 = 4u32
 pub const FLAG_LIMITER: u32 = 8u32
 pub const FLAG_ALL: u32 = 15u32
+pub const FLAG_CONVOLVER: u32 = 16u32
+pub const FLAG_FULL_P2: u32 = 31u32
 
-/// Flat telemetry floats layout (240 floats total):
+pub const SRC_POLYBLEP: u32 = 0u32
+pub const SRC_VA_SYNTH: u32 = 1u32
+pub const SRC_FM_SYNTH: u32 = 2u32
+pub const SRC_SAMPLER: u32 = 3u32
+
+/// Flat telemetry floats layout (304 floats total):
 ///   [0]  master_peak_l          [8]  bpm
 ///   [1]  master_peak_r          [9]  current_beats
 ///   [2]  master_true_peak       [10] total_pdc_samples
@@ -30,9 +41,11 @@ pub const FLAG_ALL: u32 = 15u32
 ///   [7]  sample_pos mod 2^24    [15] bus_count (8)
 ///   [16..207]  64 tracks * 3 floats: [peak_l, peak_r, comp_gr_db]
 ///   [208..239] 8 buses * 4 floats:   [peak_l, peak_r, pdc_samples, comp_gr_db]
-pub const TELEMETRY_FLOATS: u64 = 240u64
+///   [240..303] 64-bin log-frequency master FFT spectrum (dBFS, -96..0)
+pub const TELEMETRY_FLOATS: u64 = 304u64
 
 pub struct TrackChannel {
+    pub source_kind: u32
     pub phase_l: f64
     pub phase_r: f64
     pub freq_l: f64
@@ -82,6 +95,7 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
     let lfo_hz = 0.18 + (idx % 13u64).to_f64() * 0.09
 
     TrackChannel {
+        source_kind: SRC_POLYBLEP
         phase_l: std.f64.fract(idx.to_f64() * 0.137)
         phase_r: std.f64.fract(idx.to_f64() * 0.293)
         freq_l: base_hz
@@ -102,7 +116,7 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
         send0_bus: flodium.daw.BUS_RETURN_REVERB
         send0_level: 0.18 + (idx % 5u64).to_f64() * 0.04
         send0_pre_fader: false
-        send1_bus: flodium.daw.BUS_RETURN_PARALLEL
+        send1_bus: flodium.daw.BUS_RETURN_CONVOLVER
         send1_level: 0.0
         send1_pre_fader: false
         sidechain_src: flodium.daw.NO_SIDECHAIN
@@ -130,14 +144,15 @@ pub fn TrackChannel.set_device_latency(mut tr: TrackChannel, samples: u64) {
 }
 
 /// Renders one track's source + EQ + (sidechain or internal) Comp + device latency + PDC + Width/Polarity + Fader/Pan
-/// into `scratch`, storing a copy in `tap_out` for downstream sidechains.
+/// into `scratch`, storing a pre-fader copy if any pre-fader send is active.
 @inline
-priv fn TrackChannel.render_to_scratch(
+priv fn TrackChannel.process_from_scratch(
     mut tr: TrackChannel,
     inv_sr: f64,
     sc: f64,
     flags: u32,
     use_external_sc: bool,
+    synth_prefilled: bool,
     sc_buf: [simd<f64, 2>],
     mut scratch: [simd<f64, 2>],
     mut pre_fader_buf: [simd<f64, 2>],
@@ -146,43 +161,45 @@ priv fn TrackChannel.render_to_scratch(
     let use_eq = (flags & FLAG_EQ) != 0u32
     let use_comp = (flags & FLAG_COMP) != 0u32
 
-    // Stage 1: Source generation (either deterministic test impulse or PolyBLEP stereo synth)
-    if tr.impulse_mode {
-        let z = std.simd.f64x2.splat(0.0)
-        for i in 0u64..frames {
-            scratch[i] = z
-        }
-        if !tr.impulse_fired && frames > 0u64 {
-            scratch[0] = std.simd.f64x2.splat(1.0)
-            tr.impulse_fired = true
-        }
-    } else {
-        let dt_l = tr.freq_l * inv_sr
-        let dt_r = tr.freq_r * inv_sr
-        let ph_l = tr.phase_l
-        let ph_r = tr.phase_r
-        let lfo_p = tr.lfo_phase
-        let lfo_inc = tr.lfo_inc
+    // Stage 1: Source generation (skipped when VA/FM/Sampler already filled `scratch`)
+    if !synth_prefilled {
+        if tr.impulse_mode {
+            let z = std.simd.f64x2.splat(0.0)
+            for i in 0u64..frames {
+                scratch[i] = z
+            }
+            if !tr.impulse_fired && frames > 0u64 {
+                scratch[0] = std.simd.f64x2.splat(1.0)
+                tr.impulse_fired = true
+            }
+        } else {
+            let dt_l = tr.freq_l * inv_sr
+            let dt_r = tr.freq_r * inv_sr
+            let ph_l = tr.phase_l
+            let ph_r = tr.phase_r
+            let lfo_p = tr.lfo_phase
+            let lfo_inc = tr.lfo_inc
 
-        let lfo_tri = 1.0 - 2.0 * std.f64.abs(lfo_p - 0.5)
-        let env_amp = 0.35 + 0.65 * lfo_tri
-        lfo_p += lfo_inc * frames.to_f64()
-        if lfo_p >= 1.0 {
-            lfo_p -= 1.0
-        }
+            let lfo_tri = 1.0 - 2.0 * std.f64.abs(lfo_p - 0.5)
+            let env_amp = 0.35 + 0.65 * lfo_tri
+            lfo_p += lfo_inc * frames.to_f64()
+            if lfo_p >= 1.0 {
+                lfo_p -= 1.0
+            }
 
-        for i in 0u64..frames {
-            let saw_l = (2.0 * ph_l - 1.0) - poly_blep(ph_l, dt_l)
-            let saw_r = (2.0 * ph_r - 1.0) - poly_blep(ph_r, dt_r)
-            ph_l += dt_l
-            if ph_l >= 1.0 { ph_l -= 1.0 }
-            ph_r += dt_r
-            if ph_r >= 1.0 { ph_r -= 1.0 }
-            scratch[i] = std.simd.f64x2.from_array([saw_l * env_amp, saw_r * env_amp])
+            for i in 0u64..frames {
+                let saw_l = (2.0 * ph_l - 1.0) - poly_blep(ph_l, dt_l)
+                let saw_r = (2.0 * ph_r - 1.0) - poly_blep(ph_r, dt_r)
+                ph_l += dt_l
+                if ph_l >= 1.0 { ph_l -= 1.0 }
+                ph_r += dt_r
+                if ph_r >= 1.0 { ph_r -= 1.0 }
+                scratch[i] = std.simd.f64x2.from_array([saw_l * env_amp, saw_r * env_amp])
+            }
+            tr.phase_l = ph_l
+            tr.phase_r = ph_r
+            tr.lfo_phase = lfo_p
         }
-        tr.phase_l = ph_l
-        tr.phase_r = ph_r
-        tr.lfo_phase = lfo_p
     }
 
     // Stage 2: 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ
@@ -199,14 +216,13 @@ priv fn TrackChannel.render_to_scratch(
         }
     }
 
-    // Stage 4: Simulated/real track insert latency + Automatic PDC alignment
+    // Stage 4: Track insert latency + Automatic PDC alignment
     tr.device_delay.process_block(mut scratch)
     tr.pdc_line.process_block(mut scratch)
 
     // Stage 5: Mid/Side stereo width & phase polarity inversion
     flodium.daw.apply_width_polarity(mut scratch, tr.width, tr.polarity_inv)
 
-    // Capture pre-fader tap only if any pre-fader send is active
     if (tr.send0_pre_fader && tr.send0_level > 1.0e-5) || (tr.send1_pre_fader && tr.send1_level > 1.0e-5) {
         for i in 0u64..frames {
             pre_fader_buf[i] = scratch[i]
@@ -264,6 +280,7 @@ pub struct DawEngine {
     pub auto_enabled: bool
     pub active_tracks: u64
     pub flags: u32
+    pub audition_inst: u32
     pub master_gain_target: f64
     pub master_gain_smooth: f64
     pub smooth_coeff: f64
@@ -275,8 +292,13 @@ pub struct DawEngine {
     pub track_taps: Vec<simd<f64, 2>>
     pub mix_bus: Vec<simd<f64, 2>>
     pub reverb: HadamardFdnReverb
+    pub convolver: StereoConvolver
     pub limiter: LookaheadLimiter
     pub meter: LufsMeter
+    pub spectrum: SpectrumAnalyzer
+    pub va_synth: VaSynth
+    pub fm_synth: FmSynth
+    pub sampler: StereoSampler
 }
 
 pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
@@ -298,6 +320,7 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
         auto_enabled: false
         active_tracks: MAX_TRACKS
         flags: FLAG_ALL
+        audition_inst: SRC_VA_SYNTH
         master_gain_target: 0.72
         master_gain_smooth: 0.72
         smooth_coeff: one_pole_coeff(5.0, sr)
@@ -309,10 +332,14 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
         track_taps: Vec.filled<simd<f64, 2>>(MAX_TRACKS * BLOCK_SIZE, zero2)
         mix_bus: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
         reverb: HadamardFdnReverb.new(sr)
+        convolver: StereoConvolver.new(sr)
         limiter: LookaheadLimiter.new(sr, -0.1, 80.0)
         meter: LufsMeter.new(sr)
+        spectrum: SpectrumAnalyzer.new(sr)
+        va_synth: VaSynth.new(sr)
+        fm_synth: FmSynth.new(sr)
+        sampler: StereoSampler.new(sr)
     }
-    // Seed Lane 0 with a musical 4-bar Master Gain swell (disabled by default until user enables Automation)
     let spb = eng.transport.samples_per_beat()
     eng.automation.lanes[0].target = .MasterGain
     eng.automation.lanes[0].enabled = true
@@ -393,6 +420,109 @@ pub fn DawEngine.set_track_polarity(mut e: DawEngine, idx: u64, inv: bool) {
     if idx < MAX_TRACKS { e.tracks[idx].polarity_inv = inv }
 }
 
+pub fn DawEngine.set_track_source(mut e: DawEngine, idx: u64, kind: u32) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].source_kind = kind
+        if kind >= SRC_VA_SYNTH && kind <= SRC_SAMPLER {
+            e.audition_inst = kind
+        }
+    }
+}
+
+pub fn DawEngine.set_track_eq_band(
+    mut e: DawEngine,
+    idx: u64,
+    band: u32,
+    mode_u32: u32,
+    freq_hz: f64,
+    q: f64,
+    gain_db: f64,
+) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].eq.set_band(band, svf_mode_from_u32(mode_u32), freq_hz, q, gain_db, e.sample_rate)
+    }
+}
+
+pub fn DawEngine.set_track_comp(
+    mut e: DawEngine,
+    idx: u64,
+    thresh_db: f64,
+    ratio: f64,
+    knee_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    makeup_db: f64,
+) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].comp.set_params(e.sample_rate, thresh_db, ratio, knee_db, attack_ms, release_ms, makeup_db)
+    }
+}
+
+pub fn DawEngine.note_on(mut e: DawEngine, inst_kind: u32, note: u32, velocity: f64) {
+    let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    e.audition_inst = target
+    if target == SRC_VA_SYNTH {
+        e.va_synth.note_on(note, velocity)
+    } else if target == SRC_FM_SYNTH {
+        e.fm_synth.note_on(note, velocity)
+    } else if target == SRC_SAMPLER {
+        e.sampler.note_on(note, velocity)
+    }
+}
+
+pub fn DawEngine.note_off(mut e: DawEngine, inst_kind: u32, note: u32) {
+    let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    if target == SRC_VA_SYNTH {
+        e.va_synth.note_off(note)
+    } else if target == SRC_FM_SYNTH {
+        e.fm_synth.note_off(note)
+    } else if target == SRC_SAMPLER {
+        e.sampler.note_off(note)
+    }
+}
+
+pub fn DawEngine.set_instrument_preset(mut e: DawEngine, inst_kind: u32, preset: u32) {
+    if inst_kind == SRC_VA_SYNTH {
+        e.va_synth.set_preset(preset)
+    } else if inst_kind == SRC_FM_SYNTH {
+        e.fm_synth.set_preset(preset)
+    } else if inst_kind == SRC_SAMPLER {
+        e.sampler.load_preset(preset)
+    }
+}
+
+pub fn DawEngine.set_instrument_param(mut e: DawEngine, inst_kind: u32, param_id: u32, value: f64) {
+    if inst_kind == SRC_VA_SYNTH {
+        e.va_synth.set_param(param_id, value)
+    } else if inst_kind == SRC_FM_SYNTH {
+        e.fm_synth.set_param(param_id, value)
+    } else if inst_kind == SRC_SAMPLER {
+        e.sampler.set_param(param_id, value)
+    }
+}
+
+pub fn DawEngine.set_convolver_preset(mut e: DawEngine, preset: u32, wet: f64) {
+    e.convolver.wet = std.f64.clamp(wet, 0.0, 2.0)
+    if preset != e.convolver.preset {
+        e.convolver.load_preset(preset)
+    }
+}
+
+pub fn DawEngine.load_sampler_pcm(
+    mut e: DawEngine,
+    root_note: u32,
+    loop_start: u64,
+    loop_end: u64,
+    pcm_l: [f32],
+    pcm_r: [f32],
+) {
+    e.sampler.load_pcm(root_note, loop_start, loop_end, pcm_l, pcm_r)
+}
+
+pub fn DawEngine.load_convolver_ir(mut e: DawEngine, ir_l: [f32], ir_r: [f32]) {
+    e.convolver.load_ir(ir_l, ir_r)
+}
+
 pub fn DawEngine.set_track_output_bus(mut e: DawEngine, idx: u64, bus: u32) -> bool {
     if idx >= MAX_TRACKS || bus > BUS_MASTER { return false }
     e.tracks[idx].output_bus = bus
@@ -419,9 +549,7 @@ pub fn DawEngine.set_track_send(mut e: DawEngine, idx: u64, slot: u32, target_bu
 }
 
 pub fn DawEngine.set_track_sidechain(mut e: DawEngine, idx: u64, src: u32) -> bool {
-    if idx >= MAX_TRACKS { return false }
-    // Prevent self-sidechain; allow NO_SIDECHAIN or any earlier track index
-    if src == idx.to_u32() { return false }
+    if idx >= MAX_TRACKS || src == idx.to_u32() { return false }
     e.tracks[idx].sidechain_src = src
     true
 }
@@ -433,7 +561,6 @@ pub fn DawEngine.set_track_latency(mut e: DawEngine, idx: u64, samples: u64) -> 
     true
 }
 
-/// Routes `bus_idx` -> `dest_bus` (`0..7` or `BUS_MASTER`). Rejects routing cycles cleanly!
 pub fn DawEngine.set_bus_output(mut e: DawEngine, bus_idx: u64, dest_bus: u32) -> bool {
     if bus_idx >= MAX_BUSES || dest_bus > BUS_MASTER { return false }
     let prev = e.buses[bus_idx].output_bus
@@ -461,7 +588,6 @@ pub fn DawEngine.set_bus_latency(mut e: DawEngine, bus_idx: u64, samples: u64) -
     true
 }
 
-/// Applies active sample-accurate automation lanes for the given timeline sample position.
 @inline
 priv fn DawEngine.apply_automation_at(mut e: DawEngine, sample_pos: u64) {
     if !e.auto_enabled {
@@ -493,7 +619,6 @@ priv fn DawEngine.apply_automation_at(mut e: DawEngine, sample_pos: u64) {
     }
 }
 
-/// Renders a single contiguous timeline span `[start_sample .. start_sample + len)` into `out_l`/`out_r`.
 priv fn DawEngine.render_span(
     mut e: DawEngine,
     start_sample: u64,
@@ -521,7 +646,6 @@ priv fn DawEngine.render_span(
         }
     }
 
-    // Check Solo-In-Place status across active tracks
     let n_tracks = e.active_tracks
     let any_solo = for t in 0u64..n_tracks {
         if e.tracks[t].solo { break true }
@@ -531,40 +655,60 @@ priv fn DawEngine.render_span(
 
     let flags = e.flags
     let use_rev = (flags & FLAG_REVERB) != 0u32
+    let use_conv = (flags & FLAG_CONVOLVER) != 0u32
     let use_lim = (flags & FLAG_LIMITER) != 0u32
     let inv_sr = e.inv_sr
     let sc = e.smooth_coeff
 
-    // 1. Process all active tracks and accumulate into destination Group/Master + Aux Send Buses
+    let va_rendered = false
+    let fm_rendered = false
+    let smp_rendered = false
+
     for t in 0u64..n_tracks {
         let muted = e.tracks[t].mute || (any_solo && !e.tracks[t].solo)
         if muted {
             e.tracks[t].peak_l *= 0.85
             e.tracks[t].peak_r *= 0.85
-            // Clear tap slot so downstream sidechain sees silence when key track is muted
-            let tap_off = t * BLOCK_SIZE
-            for i in 0u64..frames {
-                e.track_taps[tap_off + i] = zero2
+            if t < 16u64 {
+                let tap_off = t * BLOCK_SIZE
+                for i in 0u64..frames {
+                    e.track_taps[tap_off + i] = zero2
+                }
             }
             continue
+        }
+
+        let sk = e.tracks[t].source_kind
+        let prefilled = false
+        if sk == SRC_VA_SYNTH && !va_rendered {
+            e.va_synth.process_block(mut e.track_buf[0u64..frames])
+            va_rendered = true
+            prefilled = true
+        } else if sk == SRC_FM_SYNTH && !fm_rendered {
+            e.fm_synth.process_block(mut e.track_buf[0u64..frames])
+            fm_rendered = true
+            prefilled = true
+        } else if sk == SRC_SAMPLER && !smp_rendered {
+            e.sampler.process_block(mut e.track_buf[0u64..frames])
+            smp_rendered = true
+            prefilled = true
         }
 
         let sc_src = e.tracks[t].sidechain_src
         let has_sc = sc_src < MAX_TRACKS.to_u32()
         let sc_base = if has_sc { sc_src.to_u64() * BLOCK_SIZE } else { 0u64 }
 
-        e.tracks[t].render_to_scratch(
+        e.tracks[t].process_from_scratch(
             inv_sr,
             sc,
             flags,
             has_sc,
+            prefilled,
             e.track_taps[sc_base..sc_base + frames],
             mut e.track_buf[0u64..frames],
             mut e.pre_fader_buf[0u64..frames],
         )
 
-        // Store sidechain tap only if track is low-index or has active output (fast memcpy of 128 f64x2)
-        // Store into track_taps when any track might reference it; only copy if track index < 16 or explicitly needed
         if t < 16u64 {
             let tap_off = t * BLOCK_SIZE
             for i in 0u64..frames {
@@ -572,7 +716,6 @@ priv fn DawEngine.render_span(
             }
         }
 
-        // Route main track output to Master or assigned Group Bus
         let dst = e.tracks[t].output_bus
         if dst < BUS_MASTER {
             let d = dst.to_u64()
@@ -582,11 +725,10 @@ priv fn DawEngine.render_span(
             accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
         }
 
-        // Aux Send 0 (Default: Return A — FDN Hall Reverb)
         let s0_lv = e.tracks[t].send0_level
         if s0_lv > 1.0e-5 {
             let s0_bus = e.tracks[t].send0_bus
-            if s0_bus < BUS_MASTER && (s0_bus != flodium.daw.BUS_RETURN_REVERB || use_rev) {
+            if s0_bus < BUS_MASTER && (s0_bus != flodium.daw.BUS_RETURN_REVERB || use_rev) && (s0_bus != flodium.daw.BUS_RETURN_CONVOLVER || use_conv) {
                 let b0 = s0_bus.to_u64()
                 if e.tracks[t].send0_pre_fader {
                     accum_scaled(mut e.buses[b0].buf[0u64..frames], e.pre_fader_buf[0u64..frames], s0_lv)
@@ -597,11 +739,10 @@ priv fn DawEngine.render_span(
             }
         }
 
-        // Aux Send 1 (Default: Return B — Parallel Glue Comp)
         let s1_lv = e.tracks[t].send1_level
         if s1_lv > 1.0e-5 {
             let s1_bus = e.tracks[t].send1_bus
-            if s1_bus < BUS_MASTER {
+            if s1_bus < BUS_MASTER && (s1_bus != flodium.daw.BUS_RETURN_CONVOLVER || use_conv) {
                 let b1 = s1_bus.to_u64()
                 if e.tracks[t].send1_pre_fader {
                     accum_scaled(mut e.buses[b1].buf[0u64..frames], e.pre_fader_buf[0u64..frames], s1_lv)
@@ -618,17 +759,16 @@ priv fn DawEngine.render_span(
         e.tracks[t].peak_r *= 0.85
     }
 
-    // 2. Process all 8 Group/Return Buses in exact Kahn topological order
     for k in 0u64..MAX_BUSES {
         let b = e.schedule.bus_order[k].to_u64()
         let keep_reverb_tail = e.buses[b].has_reverb && use_rev
-        if (!bus_touched[b] && !keep_reverb_tail) || e.buses[b].mute {
+        let keep_conv_tail = e.buses[b].has_convolver && use_conv
+        if (!bus_touched[b] && !keep_reverb_tail && !keep_conv_tail) || e.buses[b].mute {
             e.buses[b].peak_l *= 0.85
             e.buses[b].peak_r *= 0.85
             continue
         }
 
-        // Copy bus summing buffer into track_buf scratch so bus-to-bus routing never aliases `e.buses`
         for i in 0u64..frames {
             e.track_buf[i] = e.buses[b].buf[i]
         }
@@ -637,6 +777,8 @@ priv fn DawEngine.render_span(
             for i in 0u64..frames {
                 e.track_buf[i] = e.reverb.tick(e.track_buf[i])
             }
+        } else if e.buses[b].has_convolver && use_conv {
+            e.convolver.process_block(mut e.track_buf[0u64..frames])
         } else if e.buses[b].has_comp {
             let b_sc = e.buses[b].sidechain_src
             if b_sc < 16u32 {
@@ -650,12 +792,10 @@ priv fn DawEngine.render_span(
             }
         }
 
-        // Bus device latency + Automatic PDC alignment + Width/Polarity
         e.buses[b].device_delay.process_block(mut e.track_buf[0u64..frames])
         e.buses[b].pdc_line.process_block(mut e.track_buf[0u64..frames])
         flodium.daw.apply_width_polarity(mut e.track_buf[0u64..frames], e.buses[b].width, e.buses[b].polarity_inv)
 
-        // Bus fader + peak metering
         let bg_sm = e.buses[b].gain_smooth
         let bg_tgt = e.buses[b].gain_target
         let bpk = std.simd.f64x2.splat(0.0)
@@ -679,7 +819,6 @@ priv fn DawEngine.render_span(
         }
     }
 
-    // 3. Master Bus: Metronome -> Master Fader -> Lookahead True-Peak Limiter -> BS.1770-4 LUFS -> f32 Out
     e.transport.render_metronome(start_sample, mut e.mix_bus[0u64..frames])
 
     let mg_sm = e.master_gain_smooth
@@ -689,10 +828,63 @@ priv fn DawEngine.render_span(
         let summed = std.simd.f64x2.mul(e.mix_bus[i], std.simd.f64x2.splat(mg_sm))
         let final_v = if use_lim { e.limiter.tick(summed) } else { summed }
         e.meter.tick(final_v)
+        e.mix_bus[i] = final_v
         out_l[i] = std.simd.f64x2.lane(final_v, 0u64).to_f32()
         out_r[i] = std.simd.f64x2.lane(final_v, 1u64).to_f32()
     }
     e.master_gain_smooth = mg_sm
+    e.spectrum.push_block(e.mix_bus[0u64..frames])
+}
+
+/// Renders live instrument audition voices (VA, FM, Sampler) even when transport is stopped.
+priv fn DawEngine.render_audition(mut e: DawEngine, mut out_l: [f32], mut out_r: [f32])
+requires out_l.len() == out_r.len() && out_l.len() <= BLOCK_SIZE {
+    let frames = out_l.len()
+    let zero2 = std.simd.f64x2.splat(0.0)
+    for i in 0u64..frames {
+        e.mix_bus[i] = zero2
+    }
+
+    if e.va_synth.has_active_voices() {
+        e.va_synth.process_block(mut e.track_buf[0u64..frames])
+        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+    }
+    if e.fm_synth.has_active_voices() {
+        e.fm_synth.process_block(mut e.track_buf[0u64..frames])
+        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+    }
+    if e.sampler.has_active_voices() {
+        e.sampler.process_block(mut e.track_buf[0u64..frames])
+        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+    }
+
+    let flags = e.flags
+    if (flags & FLAG_EQ) != 0u32 {
+        e.tracks[0].eq.process_block(mut e.mix_bus[0u64..frames])
+    }
+    if (flags & FLAG_COMP) != 0u32 {
+        e.tracks[0].comp.process_block(mut e.mix_bus[0u64..frames])
+    }
+    if (flags & FLAG_CONVOLVER) != 0u32 && frames == BLOCK_SIZE {
+        for i in 0u64..frames { e.track_buf[i] = e.mix_bus[i] }
+        e.convolver.process_block(mut e.track_buf[0u64..frames])
+        accum_scaled(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames], 0.5)
+    }
+
+    let use_lim = (flags & FLAG_LIMITER) != 0u32
+    let mg = e.master_gain_target
+    e.meter.reset_block_peaks()
+    e.limiter.last_true_peak = 0.0
+    for i in 0u64..frames {
+        let summed = std.simd.f64x2.mul(e.mix_bus[i], std.simd.f64x2.splat(mg))
+        let final_v = if use_lim { e.limiter.tick(summed) } else { summed }
+        e.meter.tick(final_v)
+        e.mix_bus[i] = final_v
+        out_l[i] = std.simd.f64x2.lane(final_v, 0u64).to_f32()
+        out_r[i] = std.simd.f64x2.lane(final_v, 1u64).to_f32()
+    }
+    e.meter.commit_block()
+    e.spectrum.push_block(e.mix_bus[0u64..frames])
 }
 
 /// Processes up to `BLOCK_SIZE` (128) stereo frames with mid-block loop splitting.
@@ -705,6 +897,13 @@ pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f
     }
 
     if !e.transport.playing {
+        let live_audition = e.va_synth.has_active_voices()
+            || e.fm_synth.has_active_voices()
+            || e.sampler.has_active_voices()
+        if live_audition {
+            e.render_audition(mut out_l[0u64..frames], mut out_r[0u64..frames])
+            return frames.to_u32()
+        }
         for i in 0u64..frames {
             out_l[i] = 0.0f32
             out_r[i] = 0.0f32
@@ -740,7 +939,7 @@ pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f
     frames.to_u32()
 }
 
-/// Copies compact telemetry (Master + Transport + PDC + 64 Tracks + 8 Buses) into caller slice (0 alloc).
+/// Copies compact telemetry (Master + Transport + PDC + 64 Tracks + 8 Buses + 64 FFT bins) into caller slice.
 pub fn DawEngine.write_telemetry(e: DawEngine, mut dst: [f32]) -> u32 {
     if dst.len() < TELEMETRY_FLOATS {
         return 0u32
@@ -782,6 +981,10 @@ pub fn DawEngine.write_telemetry(e: DawEngine, mut dst: [f32]) -> u32 {
         dst[base + 1u64] = e.buses[b].peak_r.to_f32()
         dst[base + 2u64] = e.buses[b].pdc_delay_samples.to_f32()
         dst[base + 3u64] = e.buses[b].comp.gain_reduction_db.to_f32()
+    }
+
+    for k in 0u64..SPEC_BINS {
+        dst[240u64 + k] = e.spectrum.bins_db[k]
     }
 
     TELEMETRY_FLOATS.to_u32()

@@ -1,0 +1,275 @@
+/// 8-Voice Polyphonic 4-Operator DX-Style Phase-Modulation FM Synth.
+///
+/// Features:
+///   - 4 algorithms: Serial (3->2->1->0), Dual 2-Op, 3-Mod-1-Carrier, Parallel Organ
+///   - 2-sample averaged feedback on Op3 to suppress Nyquist hunting/oscillation
+///   - Per-operator ratios, output levels, ADSR envelopes, and libc-free `fast_sin_turns`
+///   - 4 presets: DX7 Rhodes E-Piano, Lately FM Bass, Crystal Glass Bell, Mint Choir Pad
+///   - Strictly zero heap allocations inside `process_block`.
+namespace flodium.dsp
+
+pub const FM_VOICES: u64 = 8u64
+
+pub struct FmVoice {
+    pub active: bool
+    pub note: u32
+    pub age: u64
+    pub vel: f64
+    pub freq: f64
+    pub pan_l: f64
+    pub pan_r: f64
+    pub ph0: f64
+    pub ph1: f64
+    pub ph2: f64
+    pub ph3: f64
+    pub fb0: f64
+    pub fb1: f64
+    pub env0: AdsrState
+    pub env1: AdsrState
+    pub env2: AdsrState
+    pub env3: AdsrState
+}
+
+pub fn FmVoice.idle(idx: u64) -> FmVoice {
+    let pan = -0.35 + 0.70 * (idx.to_f64() / 7.0)
+    let (pl, pr) = equal_power_pan(pan)
+    FmVoice {
+        active: false
+        note: 60u32
+        age: 0u64
+        vel: 0.0
+        freq: 261.63
+        pan_l: pl
+        pan_r: pr
+        ph0: 0.0
+        ph1: 0.0
+        ph2: 0.0
+        ph3: 0.0
+        fb0: 0.0
+        fb1: 0.0
+        env0: AdsrState.idle()
+        env1: AdsrState.idle()
+        env2: AdsrState.idle()
+        env3: AdsrState.idle()
+    }
+}
+
+pub struct FmSynth {
+    pub sample_rate: f64
+    pub inv_sr: f64
+    pub age_counter: u64
+    pub preset: u32
+    pub algo: u32
+    pub ratio: [f64; 4]
+    pub level: [f64; 4]
+    pub decay: [f64; 4]
+    pub mod_index: f64
+    pub feedback: f64
+    pub amp_a: f64
+    pub amp_s: f64
+    pub amp_r: f64
+    pub gain: f64
+    pub voices: Vec<FmVoice>
+}
+
+pub fn FmSynth.new(sample_rate: f64) -> FmSynth {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let voices = Vec.with_capacity<FmVoice>(FM_VOICES)
+    for i in 0u64..FM_VOICES {
+        voices.push(FmVoice.idle(i))
+    }
+    let s = FmSynth {
+        sample_rate: sr
+        inv_sr: 1.0 / sr
+        age_counter: 1u64
+        preset: 0u32
+        algo: 1u32
+        ratio: [1.0, 14.0, 1.0, 1.0]
+        level: [1.0, 0.25, 0.9, 0.65]
+        decay: [1.4, 0.14, 1.1, 0.45]
+        mod_index: 0.65
+        feedback: 0.18
+        amp_a: 0.004
+        amp_s: 0.0
+        amp_r: 0.45
+        gain: 0.30
+        voices
+    }
+    s.set_preset(0u32)
+    s
+}
+
+/// Presets: 0 = DX7 Rhodes E-Piano, 1 = Lately FM Bass, 2 = Crystal Glass Bell, 3 = Mint Choir Pad
+pub fn FmSynth.set_preset(mut s: FmSynth, preset: u32) {
+    let p = preset % 4u32
+    s.preset = p
+    if p == 0u32 {
+        s.algo = 1u32
+        s.ratio = [1.0, 14.0, 1.0, 2.0]
+        s.level = [1.0, 0.18, 0.85, 0.42]
+        s.decay = [1.8, 0.12, 1.2, 0.40]
+        s.mod_index = 0.55; s.feedback = 0.12; s.amp_a = 0.003; s.amp_s = 0.12; s.amp_r = 0.55
+    } else if p == 1u32 {
+        s.algo = 0u32
+        s.ratio = [1.0, 1.0, 2.0, 0.5]
+        s.level = [1.0, 0.72, 0.55, 0.48]
+        s.decay = [0.35, 0.20, 0.14, 0.10]
+        s.mod_index = 0.85; s.feedback = 0.42; s.amp_a = 0.002; s.amp_s = 0.28; s.amp_r = 0.14
+    } else if p == 2u32 {
+        s.algo = 2u32
+        s.ratio = [1.0, 3.5, 5.42, 7.0]
+        s.level = [1.0, 0.45, 0.28, 0.18]
+        s.decay = [2.4, 1.6, 0.9, 0.5]
+        s.mod_index = 0.72; s.feedback = 0.08; s.amp_a = 0.002; s.amp_s = 0.0; s.amp_r = 1.2
+    } else {
+        s.algo = 3u32
+        s.ratio = [1.0, 2.0, 3.0, 0.5]
+        s.level = [0.85, 0.42, 0.26, 0.52]
+        s.decay = [1.5, 1.2, 0.9, 1.6]
+        s.mod_index = 0.32; s.feedback = 0.16; s.amp_a = 0.26; s.amp_s = 0.85; s.amp_r = 0.95
+    }
+}
+
+/// Live macro updates (0=mod_index, 1=feedback, 2=algo, 3=op1_ratio, 4=attack, 5=release).
+pub fn FmSynth.set_param(mut s: FmSynth, id: u32, val: f64) {
+    if id == 0u32 { s.mod_index = std.f64.clamp(val, 0.0, 2.5) }
+    else if id == 1u32 { s.feedback = std.f64.clamp(val, 0.0, 1.2) }
+    else if id == 2u32 { s.algo = (std.f64.clamp(val, 0.0, 3.0)).to_u32() }
+    else if id == 3u32 { s.ratio[1] = std.f64.clamp(val, 0.25, 16.0) }
+    else if id == 4u32 { s.amp_a = std.f64.clamp(val, 0.001, 2.5) }
+    else if id == 5u32 { s.amp_r = std.f64.clamp(val, 0.01, 3.5) }
+}
+
+pub fn FmSynth.note_on(mut s: FmSynth, note: u32, velocity: f64) {
+    let pick: u64 = 0u64
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0u64..FM_VOICES {
+        if !s.voices[i].active {
+            pick = i
+            break
+        }
+        if s.voices[i].age < oldest {
+            oldest = s.voices[i].age
+            pick = i
+        }
+    }
+    s.age_counter += 1u64
+    s.voices[pick].active = true
+    s.voices[pick].note = note
+    s.voices[pick].age = s.age_counter
+    s.voices[pick].vel = std.f64.clamp(velocity, 0.05, 1.0)
+    s.voices[pick].freq = midi_to_hz(note)
+    s.voices[pick].fb0 = 0.0
+    s.voices[pick].fb1 = 0.0
+    s.voices[pick].env0.trigger()
+    s.voices[pick].env1.trigger()
+    s.voices[pick].env2.trigger()
+    s.voices[pick].env3.trigger()
+}
+
+pub fn FmSynth.note_off(mut s: FmSynth, note: u32) {
+    for i in 0u64..FM_VOICES {
+        if s.voices[i].active && s.voices[i].note == note {
+            s.voices[i].env0.release()
+            s.voices[i].env1.release()
+            s.voices[i].env2.release()
+            s.voices[i].env3.release()
+        }
+    }
+}
+
+pub fn FmSynth.has_active_voices(s: FmSynth) -> bool {
+    for i in 0u64..FM_VOICES {
+        if s.voices[i].active { break true }
+    } else {
+        false
+    }
+}
+
+pub fn FmSynth.process_block(mut s: FmSynth, mut out: [simd<f64, 2>]) {
+    let n = out.len()
+    let z = std.simd.f64x2.splat(0.0)
+    for i in 0u64..n {
+        out[i] = z
+    }
+
+    let sr = s.sample_rate
+    let inv_sr = s.inv_sr
+    let algo = s.algo
+    let mod_idx = s.mod_index
+    let fb_amt = s.feedback * 0.25
+    let gain = s.gain
+
+    for v_idx in 0u64..FM_VOICES {
+        if !s.voices[v_idx].active {
+            continue
+        }
+        let base_dt = s.voices[v_idx].freq * inv_sr
+        let dt0 = base_dt * s.ratio[0]
+        let dt1 = base_dt * s.ratio[1]
+        let dt2 = base_dt * s.ratio[2]
+        let dt3 = base_dt * s.ratio[3]
+        let ph0 = s.voices[v_idx].ph0
+        let ph1 = s.voices[v_idx].ph1
+        let ph2 = s.voices[v_idx].ph2
+        let ph3 = s.voices[v_idx].ph3
+        let fb0 = s.voices[v_idx].fb0
+        let fb1 = s.voices[v_idx].fb1
+        let v_gain = s.voices[v_idx].vel * gain
+        let pan_v = std.simd.f64x2.from_array([s.voices[v_idx].pan_l, s.voices[v_idx].pan_r])
+
+        for i in 0u64..n {
+            let e0 = s.voices[v_idx].env0.tick(s.amp_a, s.decay[0], s.amp_s, s.amp_r, sr)
+            if s.voices[v_idx].env0.stage == .Idle {
+                s.voices[v_idx].active = false
+                break
+            }
+            let e1 = s.voices[v_idx].env1.tick(s.amp_a, s.decay[1], 0.0, s.amp_r, sr)
+            let e2 = s.voices[v_idx].env2.tick(s.amp_a, s.decay[2], s.amp_s * 0.6, s.amp_r, sr)
+            let e3 = s.voices[v_idx].env3.tick(s.amp_a, s.decay[3], 0.0, s.amp_r, sr)
+
+            let op3 = fast_sin_turns(ph3 + 0.5 * (fb0 + fb1) * fb_amt) * (e3 * s.level[3])
+            fb1 = fb0
+            fb0 = op3
+
+            let sig = if algo == 0u32 {
+                // Serial: 3 -> 2 -> 1 -> 0
+                let op2 = fast_sin_turns(ph2 + op3 * mod_idx) * (e2 * s.level[2])
+                let op1 = fast_sin_turns(ph1 + op2 * mod_idx) * (e1 * s.level[1])
+                fast_sin_turns(ph0 + op1 * mod_idx) * (e0 * s.level[0])
+            } else if algo == 1u32 {
+                // Dual 2-Op: (3->2) + (1->0)
+                let op2 = fast_sin_turns(ph2 + op3 * mod_idx) * (e2 * s.level[2])
+                let op1 = fast_sin_turns(ph1) * (e1 * s.level[1])
+                let op0 = fast_sin_turns(ph0 + op1 * mod_idx) * (e0 * s.level[0])
+                0.55 * (op0 + op2)
+            } else if algo == 2u32 {
+                // 3-Mod-1-Carrier: (3 + 2 + 1) -> 0
+                let op2 = fast_sin_turns(ph2) * (e2 * s.level[2])
+                let op1 = fast_sin_turns(ph1) * (e1 * s.level[1])
+                fast_sin_turns(ph0 + (op1 + op2 + op3) * mod_idx * 0.6) * (e0 * s.level[0])
+            } else {
+                // Parallel Organ: 3 + 2 + 1 + 0
+                let op2 = fast_sin_turns(ph2) * (e2 * s.level[2])
+                let op1 = fast_sin_turns(ph1) * (e1 * s.level[1])
+                let op0 = fast_sin_turns(ph0) * (e0 * s.level[0])
+                0.35 * (op0 + op1 + op2 + op3)
+            }
+
+            ph0 += dt0; if ph0 >= 1.0 { ph0 -= 1.0 }
+            ph1 += dt1; if ph1 >= 1.0 { ph1 -= 1.0 }
+            ph2 += dt2; if ph2 >= 1.0 { ph2 -= 1.0 }
+            ph3 += dt3; if ph3 >= 1.0 { ph3 -= 1.0 }
+
+            let amp = sig * v_gain
+            out[i] = std.simd.f64x2.add(out[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(amp)))
+        }
+
+        s.voices[v_idx].ph0 = ph0
+        s.voices[v_idx].ph1 = ph1
+        s.voices[v_idx].ph2 = ph2
+        s.voices[v_idx].ph3 = ph3
+        s.voices[v_idx].fb0 = fb0
+        s.voices[v_idx].fb1 = fb1
+    }
+}

@@ -48,6 +48,31 @@ pub fn StereoCompressor.new(
     }
 }
 
+/// Click-free live parameter update preserving envelope and gain state.
+pub fn StereoCompressor.set_params(
+    mut s: StereoCompressor,
+    sr: f64,
+    thresh_db: f64,
+    ratio: f64,
+    knee_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    makeup_db: f64,
+) {
+    let r = std.f64.max(1.0, ratio)
+    let k = std.f64.max(0.0, knee_db)
+    let hk = k * 0.5
+    s.thresh_db = thresh_db
+    s.inv_slope = 1.0 - (1.0 / r)
+    s.knee_db = k
+    s.half_knee = hk
+    s.inv_two_knee = if k > 0.001 { 1.0 / (2.0 * k) } else { 0.0 }
+    s.knee_low_lin = db_to_lin(thresh_db - hk)
+    s.makeup_lin = db_to_lin(makeup_db)
+    s.attack_c = one_pole_coeff(attack_ms, sr)
+    s.release_c = one_pole_coeff(release_ms, sr)
+}
+
 /// Processes a stereo block in-place:
 /// - Full sample-rate stereo-linked peak envelope follower
 /// - 12 kHz (4-sample) soft-knee dB gain computer with linear-domain threshold bypass

@@ -26,20 +26,23 @@ import {
   FLAG_REVERB,
   FLAG_LIMITER,
   FLAG_ALL,
+  FLAG_CONVOLVER,
   BUS_MASTER,
   BUS_RETURN_REVERB,
   BUS_RETURN_PARALLEL,
   TEL_TRACKS_OFFSET,
   TEL_BUSES_OFFSET,
+  TEL_TOTAL_FLOATS,
 } from './shared_ring.js';
 import { FlodiumGpuRenderer } from './gpu_renderer.js';
+import { DeviceRackController } from './device_rack.js';
 
 const $ = (id) => document.getElementById(id);
 
 const canvas = $('gpu-canvas');
 const renderer = new FlodiumGpuRenderer(canvas);
 
-const telSnap = new Float32Array(768);
+const telSnap = new Float32Array(TEL_TOTAL_FLOATS);
 let sab = null;
 let sabI32 = null;
 let sabF32 = null;
@@ -53,6 +56,7 @@ let bpm = 124;
 let loopEnabled = true;
 let metroEnabled = false;
 let autoEnabled = false;
+let deviceRack = null;
 
 const BUS_NAMES = [
   'Bus 1 · Drums',
@@ -61,6 +65,7 @@ const BUS_NAMES = [
   'Bus 4 · FX',
   'Ret A · FDN Hall',
   'Ret B · Glue Comp',
+  'Ret C · Conv IR',
 ];
 
 const trackStates = Array.from({ length: 8 }, (_, i) => ({
@@ -160,6 +165,7 @@ function syncAllStateToWorklet() {
   for (const bs of busStates) {
     sendBusParams(bs);
   }
+  if (deviceRack) deviceRack.syncAllToWorklet();
 }
 
 async function initAudioGraph() {
@@ -615,6 +621,7 @@ function frameLoop(now) {
 
   const tDraw0 = performance.now();
   renderer.render(telSnap, activeTracks, sampleNorm);
+  if (deviceRack) deviceRack.drawVisuals(telSnap);
   const drawMs = performance.now() - tDraw0;
 
   if (now - lastHudTime >= 100) {
@@ -634,6 +641,19 @@ async function boot() {
   setBadge($('sab-badge'), sabOk ? 'SAB + COOP/COEP' : 'SAB BLOCKED', sabOk ? 'pass' : 'fail');
 
   buildMixerConsole();
+  deviceRack = new DeviceRackController($('device-rack'), {
+    getSabI32: () => sabI32,
+    getAudioCtx: () => audioCtx,
+    getWorkletNode: () => workletNode,
+    getDspFlags: () => dspFlags,
+    toggleFlag: (bit) => {
+      dspFlags ^= bit;
+      if (bit === FLAG_CONVOLVER) {
+        $('tog-conv').classList.toggle('active', (dspFlags & bit) !== 0);
+      }
+      if (sabI32) pushCommand(sabI32, CMD_SET_FLAGS, dspFlags);
+    },
+  });
 
   try {
     const backend = await renderer.init();

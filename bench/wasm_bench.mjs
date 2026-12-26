@@ -9,13 +9,14 @@ const SAMPLE_RATE = 48000;
 const BLOCK_SIZE = 128;
 const QUANTUM_US = (BLOCK_SIZE / SAMPLE_RATE) * 1_000_000; // 2666.6667 us
 const BUDGET_GATE_PCT = 30.0;
-const TELEMETRY_FLOATS = 240;
+const TELEMETRY_FLOATS = 304;
 
 const FLAG_EQ = 1;
 const FLAG_COMP = 2;
 const FLAG_REVERB = 4;
 const FLAG_LIMITER = 8;
 const FLAG_ALL = 15;
+const FLAG_CONVOLVER = 16;
 
 function percentile(sorted, p) {
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
@@ -33,7 +34,7 @@ async function runBenchmark() {
   const imports = WebAssembly.Module.imports(mod);
   const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
 
-  console.log('=== Flodium Phase-0 Blood WASM SIMD128 Benchmark ===');
+  console.log('=== Flodium Phase-2 Blood WASM SIMD128 Benchmark ===');
   console.log(`Binary      : ${path.relative(process.cwd(), wasmPath)} (${(wasmBytes.length / 1024).toFixed(1)} KiB)`);
   console.log(`Host imports: ${imports.length} (freestanding zero-import required)`);
   console.log(`Exports     : ${exportsList.filter((n) => n.startsWith('flodium_') || n.startsWith('blood_') || n === 'memory').join(', ')}`);
@@ -64,10 +65,11 @@ async function runBenchmark() {
     process.exit(1);
   }
 
-  function measureScenario(label, tracks, flags, warmupBlocks, benchBlocks) {
+  function measureScenario(label, tracks, flags, warmupBlocks, benchBlocks, setupFn = null) {
     ex.flodium_engine_set_playing(handle, 1);
     ex.flodium_engine_set_active_tracks(handle, tracks);
     ex.flodium_engine_set_flags(handle, flags);
+    if (setupFn) setupFn();
 
     for (let i = 0; i < warmupBlocks; i++) {
       ex.flodium_engine_process(handle, outLOff, BLOCK_SIZE, outROff, BLOCK_SIZE);
@@ -157,6 +159,23 @@ async function runBenchmark() {
     measureScenario('64 tracks (+ZDF EQ4)', 64, FLAG_EQ, 300, 3000),
     measureScenario('64 tracks (+EQ+Comp)', 64, FLAG_EQ | FLAG_COMP, 300, 3000),
     measureScenario('64 tracks (FULL GATE)', 64, FLAG_ALL, 600, 10000),
+    measureScenario('64 trk (+Conv IR+FFT)', 64, FLAG_ALL | FLAG_CONVOLVER, 200, 2000, () => {
+      ex.flodium_engine_set_track_send(handle, 0, 1, 6, 0.35, 0);
+    }),
+    measureScenario('VA+FM+Smp 24v+Conv+FFT', 3, FLAG_ALL | FLAG_CONVOLVER, 100, 1000, () => {
+      ex.flodium_engine_set_track_source(handle, 0, 1);
+      ex.flodium_engine_set_track_source(handle, 1, 2);
+      ex.flodium_engine_set_track_source(handle, 2, 3);
+      ex.flodium_engine_set_track_send(handle, 0, 1, 6, 0.35, 0);
+      ex.flodium_engine_set_instrument_param(handle, 1, 5, 10.0);
+      ex.flodium_engine_set_instrument_param(handle, 2, 5, 10.0);
+      ex.flodium_engine_set_instrument_param(handle, 3, 4, 10.0);
+      for (const n of [48, 52, 55, 60, 64, 67, 71, 72]) {
+        ex.flodium_engine_note_on(handle, 1, n, 0.8);
+        ex.flodium_engine_note_on(handle, 2, n, 0.8);
+        ex.flodium_engine_note_on(handle, 3, n, 0.8);
+      }
+    }),
   ];
 
   console.log(
@@ -169,16 +188,18 @@ async function runBenchmark() {
     );
   }
 
-  const gate = scenarios[scenarios.length - 1];
+  const gate = scenarios[5]; // 64 tracks (FULL GATE)
+  const p2 = scenarios[7];   // VA+FM+Smp 24v+Conv+FFT
   const passBudget = gate.budgetPct < BUDGET_GATE_PCT && gate.wallBudgetPct < BUDGET_GATE_PCT;
   const passP99 = gate.p99Us < QUANTUM_US * 0.5;
-  const passHeap = gate.heapDelta === 0;
-  const passAudio = gate.nonFinite === 0 && gate.energy > 1.0 && gate.maxAbs <= 0.995;
+  const passHeap = gate.heapDelta === 0 && p2.heapDelta === 0;
+  const passAudio = gate.nonFinite === 0 && gate.energy > 1.0 && gate.maxAbs <= 0.995 && p2.nonFinite === 0;
 
-  console.log('\n=== PHASE-0 DSP GATE VERDICT (64 Stereo Tracks + 4B ZDF EQ + Comp + 8-FDN Reverb + Limiter + LUFS) ===');
-  console.log(`  DSP Budget < 30% (<800 us)      : ${passBudget ? 'PASS' : 'FAIL'} (CPU ${gate.budgetPct.toFixed(2)}% = ${gate.cpuMeanUs.toFixed(1)} us | Wall ${gate.wallBudgetPct.toFixed(2)}% = ${gate.meanUs.toFixed(1)} us, ${gate.rtFactor.toFixed(1)}x realtime)`);
-  console.log(`  P99 < 50% (<1333 us)            : ${passP99 ? 'PASS' : 'FAIL'} (${gate.p99Us.toFixed(1)} us = ${gate.p99Pct.toFixed(2)}%, VM wall>Q=${gate.xruns}/10000)`);
-  console.log(`  WASM Heap Growth (== 0 B)       : ${passHeap ? 'PASS' : 'FAIL'} (${gate.heapDelta} B delta; total ${(gate.memAfter / 1024).toFixed(0)} KiB)`);
+  console.log('\n=== PHASE-2 DSP GATE VERDICT (64ch + 8-Bus DAG + PDC + Instruments + Convolver + FFT) ===');
+  console.log(`  64ch DSP Budget < 30% (<800 us) : ${passBudget ? 'PASS' : 'FAIL'} (CPU ${gate.budgetPct.toFixed(2)}% = ${gate.cpuMeanUs.toFixed(1)} us | Wall ${gate.wallBudgetPct.toFixed(2)}% = ${gate.meanUs.toFixed(1)} us, ${gate.rtFactor.toFixed(1)}x realtime)`);
+  console.log(`  64ch P99 < 50% (<1333 us)       : ${passP99 ? 'PASS' : 'FAIL'} (${gate.p99Us.toFixed(1)} us = ${gate.p99Pct.toFixed(2)}%, VM wall>Q=${gate.xruns}/10000)`);
+  console.log(`  24v VA+FM+Smp+Conv+FFT          : ${p2.budgetPct.toFixed(2)}% (${p2.cpuMeanUs.toFixed(1)} us mean, ${p2.rtFactor.toFixed(1)}x realtime)`);
+  console.log(`  WASM Heap Growth (== 0 B)       : ${passHeap ? 'PASS' : 'FAIL'} (delta=${gate.heapDelta} B / ${p2.heapDelta} B; total ${(p2.memAfter / 1024).toFixed(0)} KiB)`);
   console.log(`  Audio Integrity (finite/limited): ${passAudio ? 'PASS' : 'FAIL'} (peak=${gate.maxAbs.toFixed(4)}, lufs=${gate.lufs.toFixed(1)}, nonFinite=${gate.nonFinite})`);
 
   ex.flodium_engine_destroy(handle);

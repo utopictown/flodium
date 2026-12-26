@@ -446,3 +446,182 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Phase-2 Horizontal Device Chain & FX Rack */
+.device-scroll {
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--bg-void);
+}
+
+.device-chain {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  height: 100%;
+  min-width: max-content;
+}
+
+.device-card {
+  background: var(--bg-strip);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--mint);
+  border-radius: 4px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  height: 100%;
+}
+
+.inst-card { width: 392px; }
+.eq-card { width: 404px; }
+.comp-card { width: 224px; border-top-color: var(--amber); }
+.conv-card { width: 256px; border-top-color: #2EB591; }
+
+.dev-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dev-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.03em;
+}
+
+.dev-title-sel {
+  font-weight: 700;
+  color: var(--mint-bright);
+  border-color: var(--border-hi);
+}
+
+.dev-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.dev-macros {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  flex: 1;
+  align-content: center;
+}
+
+.inst-card .dev-macros {
+  grid-template-columns: 1fr 1fr;
+  column-gap: 10px;
+}
+
+.dev-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.dev-row input[type="range"] {
+  flex: 1;
+  min-width: 58px;
+}
+
+.dev-val {
+  min-width: 42px;
+  text-align: right;
+  color: var(--text-primary);
+}
+
+.dev-empty {
+  grid-column: 1 / -1;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 12px 6px;
+  border: 1px dashed var(--border);
+  border-radius: 3px;
+}
+
+.dev-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.piano-strip {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex: 1;
+  height: 36px;
+  background: var(--bg-void);
+  padding: 2px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
+.piano-key {
+  padding: 0;
+  border-radius: 2px;
+  height: 100%;
+  flex: 1;
+  min-width: 12px;
+}
+
+.piano-key.white {
+  background: #DCEEE9;
+  border-color: #9BB8B2;
+}
+
+.piano-key.black {
+  background: #172426;
+  border-color: #2E4347;
+  height: 66%;
+  align-self: flex-start;
+  flex: 0.72;
+}
+
+.piano-key.down {
+  background: var(--mint);
+  border-color: var(--mint-bright);
+}
+
+.eq-canvas {
+  width: 380px;
+  height: 156px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: crosshair;
+  display: block;
+}
+
+.file-btn {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--mint);
+  background: var(--mint-dim);
+  color: var(--mint-bright);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.amber-fill {
+  background: var(--amber);
+}
+

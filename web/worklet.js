@@ -5,6 +5,8 @@ import {
   TEL_BUSES_OFFSET,
   TEL_SCOPE_L_OFFSET,
   TEL_SCOPE_R_OFFSET,
+  TEL_SPECTRUM_OFFSET,
+  SPECTRUM_BINS,
   SCOPE_SAMPLES,
   CMD_SET_PLAYING,
   CMD_SET_TRACKS,
@@ -23,14 +25,22 @@ import {
   CMD_SET_TRACK_ROUTING,
   CMD_SET_TRACK_SEND,
   CMD_SET_BUS_PARAMS,
+  CMD_NOTE_ON,
+  CMD_NOTE_OFF,
+  CMD_SET_TRACK_SOURCE,
+  CMD_SET_EQ_BAND,
+  CMD_SET_TRACK_COMP,
+  CMD_SET_INST_PRESET,
+  CMD_SET_INST_PARAM,
+  CMD_SET_CONV_PRESET,
   FLAG_ALL,
   NO_SIDECHAIN,
   bitsToFloat,
-  popCommandRaw,
+  popCommand8,
 } from './shared_ring.js';
 
 const BLOCK_SIZE = 128;
-const TELEMETRY_FLOATS = 240;
+const TELEMETRY_FLOATS = 304;
 const TIMING_RING = 256;
 
 const nowMs =
@@ -54,7 +64,7 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
 
     this.sabI32 = null;
     this.sabF32 = null;
-    this.cmdScratch = [0, 0, 0, 0];
+    this.cmdScratch = [0, 0, 0, 0, 0, 0, 0, 0];
 
     this.playing = 0;
     this.activeTracks = 64;
@@ -79,8 +89,13 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
-      if (msg && msg.type === 'init') {
+      if (!msg) return;
+      if (msg.type === 'init') {
         this.initEngine(msg.wasmModule, msg.sab);
+      } else if (msg.type === 'load_sampler_pcm' && this.ready) {
+        this.loadSamplerPcm(msg.rootNote || 60, msg.loopStart || 0, msg.loopEnd || 0, msg.left, msg.right);
+      } else if (msg.type === 'load_convolver_ir' && this.ready) {
+        this.loadConvolverIr(msg.left, msg.right);
       }
     };
   }
@@ -115,6 +130,46 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
     }
   }
 
+  loadSamplerPcm(rootNote, loopStart, loopEnd, left, right) {
+    if (!left || left.length === 0) return;
+    const len = Math.min(48000, left.length);
+    const bytes = len * 4;
+    const pL = this.ex.blood_alloc(bytes, 16) >>> 0;
+    const pR = this.ex.blood_alloc(bytes, 16) >>> 0;
+    if (!pL || !pR) {
+      if (pL) this.ex.blood_free(pL, bytes);
+      if (pR) this.ex.blood_free(pR, bytes);
+      return;
+    }
+    const rArr = right && right.length >= len ? right : left;
+    new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
+    this.ex.flodium_engine_load_sampler_pcm(this.handle, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+    this.ex.blood_free(pL, bytes);
+    this.ex.blood_free(pR, bytes);
+    this.refreshViews();
+  }
+
+  loadConvolverIr(left, right) {
+    if (!left || left.length === 0) return;
+    const len = Math.min(4096, left.length);
+    const bytes = len * 4;
+    const pL = this.ex.blood_alloc(bytes, 16) >>> 0;
+    const pR = this.ex.blood_alloc(bytes, 16) >>> 0;
+    if (!pL || !pR) {
+      if (pL) this.ex.blood_free(pL, bytes);
+      if (pR) this.ex.blood_free(pR, bytes);
+      return;
+    }
+    const rArr = right && right.length >= len ? right : left;
+    new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
+    this.ex.flodium_engine_load_convolver_ir(this.handle, pL, len, pR, len);
+    this.ex.blood_free(pL, bytes);
+    this.ex.blood_free(pR, bytes);
+    this.refreshViews();
+  }
+
   refreshViews() {
     const buf = this.ex.memory.buffer;
     if (buf !== this.memBuffer) {
@@ -142,7 +197,7 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
     const cmd = this.cmdScratch;
     const ex = this.ex;
     const h = this.handle;
-    while (popCommandRaw(i32, cmd)) {
+    while (popCommand8(i32, cmd)) {
       const type = cmd[0];
       const a0 = cmd[1];
       const i1 = cmd[2];
@@ -181,24 +236,46 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
       } else if (type === CMD_SET_TRACK_MUTE_SOLO) {
         ex.flodium_engine_set_track_mute_solo(h, a0 >>> 0, i1 >>> 0);
       } else if (type === CMD_SET_TRACK_ROUTING) {
-        // arg0 = track, i1 = (outBus & 0xFF) | ((scSrc & 0xFF) << 8), i2 = latencySamples
         const outBus = i1 & 0xFF;
         const scRaw = (i1 >>> 8) & 0xFF;
         const scSrc = scRaw === 0xFF ? NO_SIDECHAIN : scRaw;
         ex.flodium_engine_set_track_routing(h, a0 >>> 0, outBus >>> 0, scSrc >>> 0, i2 >>> 0);
       } else if (type === CMD_SET_TRACK_SEND) {
-        // arg0 = (track & 0xFF) | ((slot & 3) << 8) | ((bus & 0xF) << 10) | ((pre & 1) << 14), i1 = float level
         const track = a0 & 0xFF;
         const slot = (a0 >>> 8) & 3;
         const bus = (a0 >>> 10) & 0xF;
         const pre = (a0 >>> 14) & 1;
         ex.flodium_engine_set_track_send(h, track >>> 0, slot >>> 0, bus >>> 0, bitsToFloat(i1), pre >>> 0);
       } else if (type === CMD_SET_BUS_PARAMS) {
-        // arg0 = (bus & 0xF) | ((outBus & 0xF) << 4) | ((mute & 1) << 8), i1 = float gain, i2 = latencySamples
         const bus = a0 & 0xF;
         const outBus = (a0 >>> 4) & 0xF;
         const mute = (a0 >>> 8) & 1;
         ex.flodium_engine_set_bus_params(h, bus >>> 0, outBus >>> 0, bitsToFloat(i1), mute >>> 0, i2 >>> 0);
+      } else if (type === CMD_NOTE_ON) {
+        ex.flodium_engine_note_on(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_NOTE_OFF) {
+        ex.flodium_engine_note_off(h, a0 >>> 0, i1 >>> 0);
+      } else if (type === CMD_SET_TRACK_SOURCE) {
+        ex.flodium_engine_set_track_source(h, a0 >>> 0, i1 >>> 0);
+      } else if (type === CMD_SET_EQ_BAND) {
+        // [track, band, mode, freqBits, qBits, gainBits]
+        ex.flodium_engine_set_track_eq_band(
+          h, a0 >>> 0, i1 >>> 0, i2 >>> 0,
+          bitsToFloat(cmd[4]), bitsToFloat(cmd[5]), bitsToFloat(cmd[6]),
+        );
+      } else if (type === CMD_SET_TRACK_COMP) {
+        // [track, threshBits, ratioBits, kneeBits, attBits, relBits, makeupBits]
+        ex.flodium_engine_set_track_comp(
+          h, a0 >>> 0,
+          bitsToFloat(i1), bitsToFloat(i2), bitsToFloat(cmd[4]),
+          bitsToFloat(cmd[5]), bitsToFloat(cmd[6]), bitsToFloat(cmd[7]),
+        );
+      } else if (type === CMD_SET_INST_PRESET) {
+        ex.flodium_engine_set_instrument_preset(h, a0 >>> 0, i1 >>> 0);
+      } else if (type === CMD_SET_INST_PARAM) {
+        ex.flodium_engine_set_instrument_param(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_SET_CONV_PRESET) {
+        ex.flodium_engine_set_convolver_preset(h, a0 >>> 0, bitsToFloat(i1));
       }
     }
   }
@@ -259,6 +336,11 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
       const idx = (sp + i) & (SCOPE_SAMPLES - 1);
       f32[sLBase + i] = this.scopeL[idx];
       f32[sRBase + i] = this.scopeR[idx];
+    }
+
+    const specBase = b + TEL_SPECTRUM_OFFSET;
+    for (let i = 0; i < SPECTRUM_BINS; i++) {
+      f32[specBase + i] = tel[240 + i];
     }
 
     Atomics.store(i32, I32_TEL_SEQ, (seq + 2) | 0);

@@ -1,0 +1,347 @@
+/// 8-Voice Polyphonic Virtual-Analog Synth with 2x Oversampled Nonlinear ZDF 4-Pole Ladder Filter.
+///
+/// Features:
+///   - Dual bandlimited PolyBLEP oscillators (Saw, Variable-Width Pulse, Triangle) + Sub square
+///   - Exact 2x oversampled Huovilainen/Zavalishin TPT-ZDF transistor ladder with smooth soft_clip saturation
+///   - Dedicated Amp & Filter ADSRs, key-tracking, and triangle LFO cutoff modulation
+///   - 4 studio presets: Moog Sub Bass, Prophet Brass, Juno Warm Pad, Mint Acid Pluck
+///   - Strictly zero heap allocations inside `process_block`.
+namespace flodium.dsp
+
+pub const VA_VOICES: u64 = 8u64
+
+@derive(Copy)
+pub struct Ladder2x {
+    pub s0: f64
+    pub s1: f64
+    pub s2: f64
+    pub s3: f64
+    pub prev_in: f64
+}
+
+pub fn Ladder2x.new() -> Ladder2x {
+    Ladder2x { s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0, prev_in: 0.0 }
+}
+
+pub fn Ladder2x.reset(mut f: Ladder2x) {
+    f.s0 = 0.0
+    f.s1 = 0.0
+    f.s2 = 0.0
+    f.s3 = 0.0
+    f.prev_in = 0.0
+}
+
+@inline(always)
+pub fn Ladder2x.tick(mut f: Ladder2x, x: f64, fc: f64, res: f64, drive: f64, sr: f64) -> f64 {
+    let sr2 = sr * 2.0
+    let clamped_fc = std.f64.clamp(fc, 20.0, sr * 0.45)
+    let g = std.f64.tan(PI * clamped_fc / sr2)
+    let big_g = g / (1.0 + g)
+    let g2 = big_g * big_g
+    let g3 = g2 * big_g
+    let g4 = g2 * g2
+    let k = std.f64.clamp(res, 0.0, 0.99) * 3.92
+    let inv_den = 1.0 / (1.0 + k * g4)
+
+    let mid = 0.5 * (f.prev_in + x)
+    f.prev_in = x
+
+    // Oversampled pass 1 (midpoint)
+    let big_s1 = g3 * f.s0 + g2 * f.s1 + big_g * f.s2 + f.s3
+    let u1 = soft_clip(((mid - k * big_s1) * inv_den) * drive)
+    let v01 = (u1 - f.s0) * big_g; let y01 = v01 + f.s0; f.s0 = y01 + v01
+    let v11 = (y01 - f.s1) * big_g; let y11 = v11 + f.s1; f.s1 = y11 + v11
+    let v21 = (y11 - f.s2) * big_g; let y21 = v21 + f.s2; f.s2 = y21 + v21
+    let v31 = (y21 - f.s3) * big_g; let y31 = soft_clip(v31 + f.s3); f.s3 = y31 + v31
+
+    // Oversampled pass 2 (current sample)
+    let big_s2 = g3 * f.s0 + g2 * f.s1 + big_g * f.s2 + f.s3
+    let u2 = soft_clip(((x - k * big_s2) * inv_den) * drive)
+    let v02 = (u2 - f.s0) * big_g; let y02 = v02 + f.s0; f.s0 = y02 + v02
+    let v12 = (y02 - f.s1) * big_g; let y12 = v12 + f.s1; f.s1 = y12 + v12
+    let v22 = (y12 - f.s2) * big_g; let y22 = v22 + f.s2; f.s2 = y22 + v22
+    let v32 = (y22 - f.s3) * big_g; let y32 = soft_clip(v32 + f.s3); f.s3 = y32 + v32
+
+    0.5 * (y31 + y32)
+}
+
+@inline(always)
+priv fn render_va_wave(wave: u32, ph: f64, dt: f64, pw: f64) -> f64 {
+    if wave == 1u32 {
+        // Bandlimited Pulse
+        let p = if ph < pw { 1.0 } else { -1.0 }
+        let b1 = poly_blep(ph, dt)
+        let ph2 = ph - pw
+        let ph2w = if ph2 < 0.0 { ph2 + 1.0 } else { ph2 }
+        let b2 = poly_blep(ph2w, dt)
+        p + b1 - b2
+    } else if wave == 2u32 {
+        // Triangle
+        1.0 - 4.0 * std.f64.abs(ph - 0.5)
+    } else {
+        // Bandlimited Sawtooth
+        (2.0 * ph - 1.0) - poly_blep(ph, dt)
+    }
+}
+
+pub struct VaVoice {
+    pub active: bool
+    pub note: u32
+    pub age: u64
+    pub vel: f64
+    pub freq: f64
+    pub pan_l: f64
+    pub pan_r: f64
+    pub ph1: f64
+    pub ph2: f64
+    pub sub_ph: f64
+    pub lfo_ph: f64
+    pub amp_env: AdsrState
+    pub flt_env: AdsrState
+    pub ladder: Ladder2x
+}
+
+pub fn VaVoice.idle(idx: u64) -> VaVoice {
+    let pan = -0.35 + 0.70 * (idx.to_f64() / 7.0)
+    let (pl, pr) = equal_power_pan(pan)
+    VaVoice {
+        active: false
+        note: 60u32
+        age: 0u64
+        vel: 0.0
+        freq: 261.63
+        pan_l: pl
+        pan_r: pr
+        ph1: 0.0
+        ph2: 0.0
+        sub_ph: 0.0
+        lfo_ph: 0.0
+        amp_env: AdsrState.idle()
+        flt_env: AdsrState.idle()
+        ladder: Ladder2x.new()
+    }
+}
+
+pub struct VaSynth {
+    pub sample_rate: f64
+    pub inv_sr: f64
+    pub age_counter: u64
+    pub preset: u32
+    pub osc1_wave: u32
+    pub osc2_wave: u32
+    pub osc2_semi: f64
+    pub detune_cents: f64
+    pub osc_mix: f64
+    pub sub_level: f64
+    pub pw: f64
+    pub cutoff_hz: f64
+    pub resonance: f64
+    pub drive: f64
+    pub flt_env_amt: f64
+    pub key_track: f64
+    pub lfo_rate: f64
+    pub lfo_cutoff: f64
+    pub amp_a: f64
+    pub amp_d: f64
+    pub amp_s: f64
+    pub amp_r: f64
+    pub flt_a: f64
+    pub flt_d: f64
+    pub flt_s: f64
+    pub flt_r: f64
+    pub gain: f64
+    pub voices: Vec<VaVoice>
+}
+
+pub fn VaSynth.new(sample_rate: f64) -> VaSynth {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let voices = Vec.with_capacity<VaVoice>(VA_VOICES)
+    for i in 0u64..VA_VOICES {
+        voices.push(VaVoice.idle(i))
+    }
+    let s = VaSynth {
+        sample_rate: sr
+        inv_sr: 1.0 / sr
+        age_counter: 1u64
+        preset: 0u32
+        osc1_wave: 0u32
+        osc2_wave: 0u32
+        osc2_semi: 0.0
+        detune_cents: 9.0
+        osc_mix: 0.5
+        sub_level: 0.35
+        pw: 0.5
+        cutoff_hz: 1200.0
+        resonance: 0.35
+        drive: 1.4
+        flt_env_amt: 2800.0
+        key_track: 0.45
+        lfo_rate: 1.2
+        lfo_cutoff: 120.0
+        amp_a: 0.008
+        amp_d: 0.22
+        amp_s: 0.65
+        amp_r: 0.28
+        flt_a: 0.005
+        flt_d: 0.28
+        flt_s: 0.25
+        flt_r: 0.25
+        gain: 0.32
+        voices
+    }
+    s.set_preset(0u32)
+    s
+}
+
+/// Presets: 0 = Moog Sub Bass, 1 = Prophet Brass, 2 = Juno Warm Pad, 3 = Mint Acid Pluck
+pub fn VaSynth.set_preset(mut s: VaSynth, preset: u32) {
+    let p = preset % 4u32
+    s.preset = p
+    if p == 0u32 {
+        s.osc1_wave = 0u32; s.osc2_wave = 1u32; s.osc2_semi = -12.0; s.detune_cents = 6.0
+        s.osc_mix = 0.42; s.sub_level = 0.55; s.pw = 0.45
+        s.cutoff_hz = 280.0; s.resonance = 0.42; s.drive = 1.85; s.flt_env_amt = 1800.0
+        s.amp_a = 0.004; s.amp_d = 0.18; s.amp_s = 0.72; s.amp_r = 0.14
+        s.flt_a = 0.003; s.flt_d = 0.22; s.flt_s = 0.18; s.flt_r = 0.16
+        s.lfo_rate = 0.8; s.lfo_cutoff = 40.0
+    } else if p == 1u32 {
+        s.osc1_wave = 0u32; s.osc2_wave = 0u32; s.osc2_semi = 0.0; s.detune_cents = 14.0
+        s.osc_mix = 0.50; s.sub_level = 0.15; s.pw = 0.5
+        s.cutoff_hz = 620.0; s.resonance = 0.28; s.drive = 1.35; s.flt_env_amt = 3400.0
+        s.amp_a = 0.045; s.amp_d = 0.30; s.amp_s = 0.82; s.amp_r = 0.32
+        s.flt_a = 0.085; s.flt_d = 0.42; s.flt_s = 0.48; s.flt_r = 0.35
+        s.lfo_rate = 3.2; s.lfo_cutoff = 110.0
+    } else if p == 2u32 {
+        s.osc1_wave = 1u32; s.osc2_wave = 0u32; s.osc2_semi = 12.0; s.detune_cents = 18.0
+        s.osc_mix = 0.45; s.sub_level = 0.25; s.pw = 0.38
+        s.cutoff_hz = 950.0; s.resonance = 0.22; s.drive = 1.15; s.flt_env_amt = 1400.0
+        s.amp_a = 0.28; s.amp_d = 0.50; s.amp_s = 0.88; s.amp_r = 0.90
+        s.flt_a = 0.35; s.flt_d = 0.65; s.flt_s = 0.55; s.flt_r = 0.85
+        s.lfo_rate = 0.55; s.lfo_cutoff = 280.0
+    } else {
+        s.osc1_wave = 0u32; s.osc2_wave = 1u32; s.osc2_semi = 0.0; s.detune_cents = 8.0
+        s.osc_mix = 0.30; s.sub_level = 0.20; s.pw = 0.28
+        s.cutoff_hz = 380.0; s.resonance = 0.78; s.drive = 2.25; s.flt_env_amt = 4800.0
+        s.amp_a = 0.002; s.amp_d = 0.16; s.amp_s = 0.15; s.amp_r = 0.18
+        s.flt_a = 0.002; s.flt_d = 0.14; s.flt_s = 0.05; s.flt_r = 0.14
+        s.lfo_rate = 1.8; s.lfo_cutoff = 90.0
+    }
+}
+
+/// Live macro parameter updates (0=cutoff, 1=res, 2=drive, 3=env_amt, 4=attack, 5=release, 6=mix, 7=sub).
+pub fn VaSynth.set_param(mut s: VaSynth, id: u32, val: f64) {
+    if id == 0u32 { s.cutoff_hz = std.f64.clamp(val, 40.0, 14000.0) }
+    else if id == 1u32 { s.resonance = std.f64.clamp(val, 0.0, 0.96) }
+    else if id == 2u32 { s.drive = std.f64.clamp(val, 0.5, 4.0) }
+    else if id == 3u32 { s.flt_env_amt = std.f64.clamp(val, 0.0, 9000.0) }
+    else if id == 4u32 { s.amp_a = std.f64.clamp(val, 0.001, 2.5) }
+    else if id == 5u32 { s.amp_r = std.f64.clamp(val, 0.01, 3.5) }
+    else if id == 6u32 { s.osc_mix = std.f64.clamp(val, 0.0, 1.0) }
+    else if id == 7u32 { s.sub_level = std.f64.clamp(val, 0.0, 1.0) }
+}
+
+pub fn VaSynth.note_on(mut s: VaSynth, note: u32, velocity: f64) {
+    let pick: u64 = 0u64
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0u64..VA_VOICES {
+        if !s.voices[i].active {
+            pick = i
+            break
+        }
+        if s.voices[i].age < oldest {
+            oldest = s.voices[i].age
+            pick = i
+        }
+    }
+    s.age_counter += 1u64
+    s.voices[pick].active = true
+    s.voices[pick].note = note
+    s.voices[pick].age = s.age_counter
+    s.voices[pick].vel = std.f64.clamp(velocity, 0.05, 1.0)
+    s.voices[pick].freq = midi_to_hz(note)
+    s.voices[pick].ladder.reset()
+    s.voices[pick].amp_env.trigger()
+    s.voices[pick].flt_env.trigger()
+}
+
+pub fn VaSynth.note_off(mut s: VaSynth, note: u32) {
+    for i in 0u64..VA_VOICES {
+        if s.voices[i].active && s.voices[i].note == note {
+            s.voices[i].amp_env.release()
+            s.voices[i].flt_env.release()
+        }
+    }
+}
+
+pub fn VaSynth.has_active_voices(s: VaSynth) -> bool {
+    for i in 0u64..VA_VOICES {
+        if s.voices[i].active { break true }
+    } else {
+        false
+    }
+}
+
+/// Renders all active VA voices additively into `out` (zero allocations).
+pub fn VaSynth.process_block(mut s: VaSynth, mut out: [simd<f64, 2>]) {
+    let n = out.len()
+    let z = std.simd.f64x2.splat(0.0)
+    for i in 0u64..n {
+        out[i] = z
+    }
+
+    let sr = s.sample_rate
+    let inv_sr = s.inv_sr
+    let osc2_ratio = std.f64.pow(2.0, (s.osc2_semi + s.detune_cents * 0.01) / 12.0)
+    let mix1 = 1.0 - s.osc_mix
+    let mix2 = s.osc_mix
+    let sub_lv = s.sub_level
+    let lfo_inc = s.lfo_rate * inv_sr
+    let gain = s.gain
+
+    for v_idx in 0u64..VA_VOICES {
+        if !s.voices[v_idx].active {
+            continue
+        }
+        let dt1 = s.voices[v_idx].freq * inv_sr
+        let dt2 = dt1 * osc2_ratio
+        let dt_sub = dt1 * 0.5
+        let ph1 = s.voices[v_idx].ph1
+        let ph2 = s.voices[v_idx].ph2
+        let sub_ph = s.voices[v_idx].sub_ph
+        let lfo_ph = s.voices[v_idx].lfo_ph
+        let v_gain = s.voices[v_idx].vel * gain
+        let pan_v = std.simd.f64x2.from_array([s.voices[v_idx].pan_l, s.voices[v_idx].pan_r])
+        let base_fc = s.cutoff_hz + (s.voices[v_idx].freq - 220.0) * s.key_track
+
+        for i in 0u64..n {
+            let a_env = s.voices[v_idx].amp_env.tick(s.amp_a, s.amp_d, s.amp_s, s.amp_r, sr)
+            if s.voices[v_idx].amp_env.stage == .Idle {
+                s.voices[v_idx].active = false
+                break
+            }
+            let f_env = s.voices[v_idx].flt_env.tick(s.flt_a, s.flt_d, s.flt_s, s.flt_r, sr)
+
+            let o1 = render_va_wave(s.osc1_wave, ph1, dt1, s.pw)
+            let o2 = render_va_wave(s.osc2_wave, ph2, dt2, s.pw)
+            let sub = if sub_ph < 0.5 { 1.0 } else { -1.0 }
+            let raw = (o1 * mix1 + o2 * mix2 + sub * sub_lv) * 0.55
+
+            ph1 += dt1; if ph1 >= 1.0 { ph1 -= 1.0 }
+            ph2 += dt2; if ph2 >= 1.0 { ph2 -= 1.0 }
+            sub_ph += dt_sub; if sub_ph >= 1.0 { sub_ph -= 1.0 }
+
+            let lfo = 1.0 - 4.0 * std.f64.abs(lfo_ph - 0.5)
+            lfo_ph += lfo_inc; if lfo_ph >= 1.0 { lfo_ph -= 1.0 }
+
+            let fc = base_fc + f_env * s.flt_env_amt + lfo * s.lfo_cutoff
+            let flt_y = s.voices[v_idx].ladder.tick(raw, fc, s.resonance, s.drive, sr)
+            let amp = flt_y * a_env * v_gain
+            out[i] = std.simd.f64x2.add(out[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(amp)))
+        }
+
+        s.voices[v_idx].ph1 = ph1
+        s.voices[v_idx].ph2 = ph2
+        s.voices[v_idx].sub_ph = sub_ph
+        s.voices[v_idx].lfo_ph = lfo_ph
+    }
+}

@@ -152,6 +152,120 @@ pub fn flodium_engine_set_bus_params(handle: u64, bus: u32, out_bus: u32, gain: 
     if eng.set_bus_output(idx, out_bus) { 1u32 } else { 0u32 }
 }
 
+// ── Phase-2 Instrument, Live EQ/Comp, Convolver & Sample Load Exports ──
+
+@export("flodium_engine_note_on")
+pub fn flodium_engine_note_on(handle: u64, inst_kind: u32, note: u32, velocity: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.note_on(inst_kind, note, velocity.to_f64())
+    1u32
+}
+
+@export("flodium_engine_note_off")
+pub fn flodium_engine_note_off(handle: u64, inst_kind: u32, note: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.note_off(inst_kind, note)
+    1u32
+}
+
+@export("flodium_engine_set_track_source")
+pub fn flodium_engine_set_track_source(handle: u64, track: u32, source_kind: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_source(track.to_u64(), source_kind)
+    1u32
+}
+
+@export("flodium_engine_set_track_eq_band")
+pub fn flodium_engine_set_track_eq_band(
+    handle: u64,
+    track: u32,
+    band: u32,
+    mode_u32: u32,
+    freq_hz: f32,
+    q: f32,
+    gain_db: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_eq_band(track.to_u64(), band, mode_u32, freq_hz.to_f64(), q.to_f64(), gain_db.to_f64())
+    1u32
+}
+
+@export("flodium_engine_set_track_comp")
+pub fn flodium_engine_set_track_comp(
+    handle: u64,
+    track: u32,
+    thresh_db: f32,
+    ratio: f32,
+    knee_db: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    makeup_db: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_comp(
+        track.to_u64(),
+        thresh_db.to_f64(),
+        ratio.to_f64(),
+        knee_db.to_f64(),
+        attack_ms.to_f64(),
+        release_ms.to_f64(),
+        makeup_db.to_f64(),
+    )
+    1u32
+}
+
+@export("flodium_engine_set_instrument_preset")
+pub fn flodium_engine_set_instrument_preset(handle: u64, inst_kind: u32, preset: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_instrument_preset(inst_kind, preset)
+    1u32
+}
+
+@export("flodium_engine_set_instrument_param")
+pub fn flodium_engine_set_instrument_param(handle: u64, inst_kind: u32, param_id: u32, value: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_instrument_param(inst_kind, param_id, value.to_f64())
+    1u32
+}
+
+@export("flodium_engine_set_convolver_preset")
+pub fn flodium_engine_set_convolver_preset(handle: u64, preset: u32, wet: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_convolver_preset(preset, wet.to_f64())
+    1u32
+}
+
+@export("flodium_engine_load_sampler_pcm")
+pub fn flodium_engine_load_sampler_pcm(
+    handle: u64,
+    root_note: u32,
+    loop_start: u32,
+    loop_end: u32,
+    pcm_l: [f32],
+    pcm_r: [f32],
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.load_sampler_pcm(root_note, loop_start.to_u64(), loop_end.to_u64(), pcm_l, pcm_r)
+    1u32
+}
+
+@export("flodium_engine_load_convolver_ir")
+pub fn flodium_engine_load_convolver_ir(handle: u64, ir_l: [f32], ir_r: [f32]) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.load_convolver_ir(ir_l, ir_r)
+    1u32
+}
+
 pub fn handle_process(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> u32 {
     let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
     defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
@@ -198,10 +312,21 @@ pub fn root(flag: u32) -> u32 {
         let _ = flodium_engine_set_track_routing(h, 0u32, dsp.BUS_MASTER, daw.NO_SIDECHAIN, 0u32)
         let _ = flodium_engine_set_track_send(h, 0u32, 0u32, daw.BUS_RETURN_REVERB, 0.2f32, 0u32)
         let _ = flodium_engine_set_bus_params(h, 0u32, dsp.BUS_MASTER, 1.0f32, 0u32, 0u32)
+        let _ = flodium_engine_note_on(h, dsp.SRC_VA_SYNTH, 60u32, 0.8f32)
+        let _ = flodium_engine_note_off(h, dsp.SRC_VA_SYNTH, 60u32)
+        let _ = flodium_engine_set_track_source(h, 0u32, dsp.SRC_POLYBLEP)
+        let _ = flodium_engine_set_track_eq_band(h, 0u32, 2u32, 3u32, 1000.0f32, 1.0f32, 0.0f32)
+        let _ = flodium_engine_set_track_comp(h, 0u32, -18.0f32, 3.0f32, 6.0f32, 8.0f32, 120.0f32, 1.5f32)
+        let _ = flodium_engine_set_instrument_preset(h, dsp.SRC_VA_SYNTH, 0u32)
+        let _ = flodium_engine_set_instrument_param(h, dsp.SRC_VA_SYNTH, 0u32, 1200.0f32)
+        let _ = flodium_engine_set_convolver_preset(h, 0u32, 0.45f32)
+        let tiny: [f32; 8] = [0.0f32; 8]
+        let _ = flodium_engine_load_sampler_pcm(h, 60u32, 0u32, 0u32, tiny, tiny)
+        let _ = flodium_engine_load_convolver_ir(h, tiny, tiny)
         let l: [f32; 128] = [0.0f32; 128]
         let r: [f32; 128] = [0.0f32; 128]
         let _ = flodium_engine_process(h, mut l, mut r)
-        let tel: [f32; 240] = [0.0f32; 240]
+        let tel: [f32; 304] = [0.0f32; 304]
         let _ = flodium_engine_read_telemetry(h, mut tel)
         let _ = flodium_engine_destroy(h)
     }

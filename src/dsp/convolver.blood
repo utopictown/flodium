@@ -1,0 +1,360 @@
+/// Zero-Latency True-Stereo Uniform Partitioned-FFT Convolution Reverb.
+///
+/// Matches the AudioWorklet quantum (`128` samples) so added algorithmic latency is **0 samples**.
+/// Uses overlap-save 256-pt Radix-2 FFT across 32 partitions (4096 samples = 85.3 ms @ 48 kHz)
+/// with 4 independent spectra (`LL`, `LR`, `RL`, `RR`) and zero allocations inside `process_block`.
+namespace flodium.dsp
+
+pub const CONV_BLOCK: u64 = 128u64
+pub const CONV_FFT: u64 = 256u64
+pub const CONV_BINS: u64 = 129u64
+pub const CONV_PARTS: u64 = 32u64
+pub const CONV_PART_MASK: u64 = 31u64
+pub const CONV_SPEC_LEN: u64 = 4128u64 // CONV_PARTS * CONV_BINS
+
+pub struct StereoConvolver {
+    pub sample_rate: f64
+    pub fft: Radix2Fft
+    pub prev_l: Vec<f64>
+    pub prev_r: Vec<f64>
+    pub fdl_l_re: Vec<f64>
+    pub fdl_l_im: Vec<f64>
+    pub fdl_r_re: Vec<f64>
+    pub fdl_r_im: Vec<f64>
+    pub fdl_pos: u64
+    pub ir_ll_re: Vec<f64>
+    pub ir_ll_im: Vec<f64>
+    pub ir_lr_re: Vec<f64>
+    pub ir_lr_im: Vec<f64>
+    pub ir_rl_re: Vec<f64>
+    pub ir_rl_im: Vec<f64>
+    pub ir_rr_re: Vec<f64>
+    pub ir_rr_im: Vec<f64>
+    pub active_parts: u64
+    pub tmp_re: Vec<f64>
+    pub tmp_im: Vec<f64>
+    pub acc_l_re: Vec<f64>
+    pub acc_l_im: Vec<f64>
+    pub acc_r_re: Vec<f64>
+    pub acc_r_im: Vec<f64>
+    pub preset: u32
+    pub wet: f64
+}
+
+pub fn StereoConvolver.new(sample_rate: f64) -> StereoConvolver {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let conv = StereoConvolver {
+        sample_rate: sr
+        fft: Radix2Fft.new(CONV_FFT)
+        prev_l: Vec.filled<f64>(CONV_BLOCK, 0.0)
+        prev_r: Vec.filled<f64>(CONV_BLOCK, 0.0)
+        fdl_l_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        fdl_l_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        fdl_r_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        fdl_r_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        fdl_pos: 0u64
+        ir_ll_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_ll_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_lr_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_lr_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_rl_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_rl_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_rr_re: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        ir_rr_im: Vec.filled<f64>(CONV_SPEC_LEN, 0.0)
+        active_parts: CONV_PARTS
+        tmp_re: Vec.filled<f64>(CONV_FFT, 0.0)
+        tmp_im: Vec.filled<f64>(CONV_FFT, 0.0)
+        acc_l_re: Vec.filled<f64>(CONV_FFT, 0.0)
+        acc_l_im: Vec.filled<f64>(CONV_FFT, 0.0)
+        acc_r_re: Vec.filled<f64>(CONV_FFT, 0.0)
+        acc_r_im: Vec.filled<f64>(CONV_FFT, 0.0)
+        preset: 0u32
+        wet: 0.45
+    }
+    conv.load_preset(0u32)
+    conv
+}
+
+pub fn StereoConvolver.reset_fdl(mut c: StereoConvolver) {
+    for i in 0u64..CONV_BLOCK {
+        c.prev_l[i] = 0.0
+        c.prev_r[i] = 0.0
+    }
+    for i in 0u64..CONV_SPEC_LEN {
+        c.fdl_l_re[i] = 0.0
+        c.fdl_l_im[i] = 0.0
+        c.fdl_r_re[i] = 0.0
+        c.fdl_r_im[i] = 0.0
+    }
+    c.fdl_pos = 0u64
+}
+
+priv fn StereoConvolver.clear_ir(mut c: StereoConvolver) {
+    for i in 0u64..CONV_SPEC_LEN {
+        c.ir_ll_re[i] = 0.0
+        c.ir_ll_im[i] = 0.0
+        c.ir_lr_re[i] = 0.0
+        c.ir_lr_im[i] = 0.0
+        c.ir_rl_re[i] = 0.0
+        c.ir_rl_im[i] = 0.0
+        c.ir_rr_re[i] = 0.0
+        c.ir_rr_im[i] = 0.0
+    }
+}
+
+/// Partitions a true-stereo 4-channel IR matrix (`0=LL, 1=RR, 2=LR, 3=RL`) into FFT spectra.
+priv fn StereoConvolver.store_part_fft(
+    mut c: StereoConvolver,
+    part: u64,
+    chan: u32,
+    src: [f64],
+) {
+    for i in 0u64..CONV_FFT {
+        c.tmp_re[i] = if i < CONV_BLOCK && i < src.len() { src[i] } else { 0.0 }
+        c.tmp_im[i] = 0.0
+    }
+    c.fft.transform(mut c.tmp_re[0u64..CONV_FFT], mut c.tmp_im[0u64..CONV_FFT], false)
+    let base = part * CONV_BINS
+    if chan == 0u32 {
+        for k in 0u64..CONV_BINS {
+            c.ir_ll_re[base + k] = c.tmp_re[k]
+            c.ir_ll_im[base + k] = c.tmp_im[k]
+        }
+    } else if chan == 1u32 {
+        for k in 0u64..CONV_BINS {
+            c.ir_rr_re[base + k] = c.tmp_re[k]
+            c.ir_rr_im[base + k] = c.tmp_im[k]
+        }
+    } else if chan == 2u32 {
+        for k in 0u64..CONV_BINS {
+            c.ir_lr_re[base + k] = c.tmp_re[k]
+            c.ir_lr_im[base + k] = c.tmp_im[k]
+        }
+    } else {
+        for k in 0u64..CONV_BINS {
+            c.ir_rl_re[base + k] = c.tmp_re[k]
+            c.ir_rl_im[base + k] = c.tmp_im[k]
+        }
+    }
+}
+
+/// Loads a stereo IR (`ir_l`, `ir_r` f32 PCM). Sets `cross_mix` in `[0, 1]` for true-stereo L<->R bleed.
+pub fn StereoConvolver.load_ir_with_cross(
+    mut c: StereoConvolver,
+    ir_l: [f32],
+    ir_r: [f32],
+    cross_mix: f64,
+) {
+    c.clear_ir()
+    c.reset_fdl()
+    let max_len = if ir_l.len() > ir_r.len() { ir_l.len() } else { ir_r.len() }
+    let capped = if max_len > CONV_PARTS * CONV_BLOCK { CONV_PARTS * CONV_BLOCK } else { max_len }
+    let parts = if capped == 0u64 { 1u64 } else { (capped + CONV_BLOCK - 1u64) / CONV_BLOCK }
+    c.active_parts = parts
+
+    let p_ll: [f64; 128] = [0.0; 128]
+    let p_rr: [f64; 128] = [0.0; 128]
+    let p_lr: [f64; 128] = [0.0; 128]
+    let p_rl: [f64; 128] = [0.0; 128]
+
+    for p in 0u64..parts {
+        let off = p * CONV_BLOCK
+        for i in 0u64..CONV_BLOCK {
+            let idx = off + i
+            let sl = if idx < ir_l.len() { ir_l[idx].to_f64() } else { 0.0 }
+            let sr = if idx < ir_r.len() { ir_r[idx].to_f64() } else { 0.0 }
+            p_ll[i] = sl
+            p_rr[i] = sr
+            p_lr[i] = sr * cross_mix
+            p_rl[i] = sl * cross_mix
+        }
+        c.store_part_fft(p, 0u32, p_ll)
+        c.store_part_fft(p, 1u32, p_rr)
+        if cross_mix > 1.0e-6 {
+            c.store_part_fft(p, 2u32, p_lr)
+            c.store_part_fft(p, 3u32, p_rl)
+        }
+    }
+}
+
+/// Public IR loader for user-uploaded WAV impulse responses (with subtle natural stereo cross-feed).
+pub fn StereoConvolver.load_ir(mut c: StereoConvolver, ir_l: [f32], ir_r: [f32]) {
+    c.load_ir_with_cross(ir_l, ir_r, 0.12)
+}
+
+/// Generates deterministic true-stereo studio IR presets:
+///   0: Studio Room   1: EMT Plate   2: Concert Chamber   3: Guitar Cab 4x12
+@overflow(wrap)
+pub fn StereoConvolver.load_preset(mut c: StereoConvolver, preset: u32) {
+    let p_id = preset % 4u32
+    c.preset = p_id
+    let total = CONV_PARTS * CONV_BLOCK
+    let ir_l = Vec.filled<f32>(total, 0.0f32)
+    let ir_r = Vec.filled<f32>(total, 0.0f32)
+
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ (p_id.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+
+    if p_id == 3u32 {
+        // 4x12 Guitar Cabinet: tight resonant bandpass impulse + early cabinet reflections
+        let lp_l: f64 = 0.0
+        let lp_r: f64 = 0.0
+        let hp_l: f64 = 0.0
+        let hp_r: f64 = 0.0
+        for i in 0u64..512u64 {
+            let t = i.to_f64() / 48000.0
+            let env = std.f64.exp(-t * 180.0)
+            let excite_l = if i == 0u64 { 0.85 } else if i == 17u64 { -0.45 } else if i == 31u64 { 0.28 } else { 0.0 }
+            let excite_r = if i == 0u64 { 0.80 } else if i == 23u64 { -0.42 } else if i == 39u64 { 0.25 } else { 0.0 }
+            let res_l = fast_sin_turns(t * 115.0) * 0.22 + fast_sin_turns(t * 2150.0) * 0.14
+            let res_r = fast_sin_turns(t * 122.0) * 0.22 + fast_sin_turns(t * 2420.0) * 0.12
+            let raw_l = (excite_l + res_l) * env
+            let raw_r = (excite_r + res_r) * env
+            lp_l = lp_l + 0.32 * (raw_l - lp_l)
+            lp_r = lp_r + 0.30 * (raw_r - lp_r)
+            hp_l = hp_l + 0.015 * (lp_l - hp_l)
+            hp_r = hp_r + 0.015 * (lp_r - hp_r)
+            ir_l[i] = ((lp_l - hp_l) * 1.15).to_f32()
+            ir_r[i] = ((lp_r - hp_r) * 1.15).to_f32()
+        }
+        c.load_ir_with_cross(ir_l, ir_r, 0.05)
+        return
+    }
+
+    let decay_rate: f64 = if p_id == 0u32 { 65.0 } else if p_id == 1u32 { 42.0 } else { 34.0 }
+    let damp_coeff: f64 = if p_id == 0u32 { 0.42 } else if p_id == 1u32 { 0.68 } else { 0.32 }
+    let norm_scale: f64 = if p_id == 0u32 { 0.16 } else if p_id == 1u32 { 0.14 } else { 0.18 }
+    let lp_l: f64 = 0.0
+    let lp_r: f64 = 0.0
+
+    for i in 0u64..total {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let nl = ((rng >> 40u64).to_f64() / 8388608.0) - 1.0
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let nr = ((rng >> 40u64).to_f64() / 8388608.0) - 1.0
+
+        let t = i.to_f64() / c.sample_rate
+        let env = std.f64.exp(-t * decay_rate)
+        let ramp = if i < 24u64 { i.to_f64() / 24.0 } else { 1.0 }
+        let s_l = nl * env * ramp * norm_scale
+        let s_r = nr * env * ramp * norm_scale
+
+        lp_l = lp_l + damp_coeff * (s_l - lp_l)
+        lp_r = lp_r + damp_coeff * (s_r - lp_r)
+        ir_l[i] = lp_l.to_f32()
+        ir_r[i] = lp_r.to_f32()
+    }
+
+    // Add distinct early room reflections
+    if p_id == 0u32 {
+        ir_l[47] += 0.32f32; ir_r[61] += 0.29f32
+        ir_l[131] += 0.24f32; ir_r[157] += 0.22f32
+        ir_l[263] += 0.17f32; ir_r[293] += 0.15f32
+    } else if p_id == 2u32 {
+        ir_l[89] += 0.28f32; ir_r[107] += 0.26f32
+        ir_l[211] += 0.22f32; ir_r[251] += 0.20f32
+        ir_l[419] += 0.16f32; ir_r[467] += 0.14f32
+    }
+
+    let cross = if p_id == 1u32 { 0.25 } else { 0.18 }
+    c.load_ir_with_cross(ir_l, ir_r, cross)
+}
+
+/// Executes zero-latency overlap-save partitioned-FFT true-stereo convolution in-place on `buf`.
+/// Strictly zero heap allocations inside `process_block`.
+pub fn StereoConvolver.process_block(mut c: StereoConvolver, mut buf: [simd<f64, 2>]) {
+    let n = buf.len()
+    if n != CONV_BLOCK {
+        return
+    }
+
+    let pos = c.fdl_pos
+    let fdl_off = pos * CONV_BINS
+
+    // 1. Transform L channel [prev_l, cur_l] -> fdl_l[pos]
+    for i in 0u64..CONV_BLOCK {
+        c.tmp_re[i] = c.prev_l[i]
+        let xl = std.simd.f64x2.lane(buf[i], 0u64)
+        c.tmp_re[CONV_BLOCK + i] = xl
+        c.prev_l[i] = xl
+        c.tmp_im[i] = 0.0
+        c.tmp_im[CONV_BLOCK + i] = 0.0
+    }
+    c.fft.transform(mut c.tmp_re[0u64..CONV_FFT], mut c.tmp_im[0u64..CONV_FFT], false)
+    for k in 0u64..CONV_BINS {
+        c.fdl_l_re[fdl_off + k] = c.tmp_re[k]
+        c.fdl_l_im[fdl_off + k] = c.tmp_im[k]
+    }
+
+    // 2. Transform R channel [prev_r, cur_r] -> fdl_r[pos]
+    for i in 0u64..CONV_BLOCK {
+        c.tmp_re[i] = c.prev_r[i]
+        let xr = std.simd.f64x2.lane(buf[i], 1u64)
+        c.tmp_re[CONV_BLOCK + i] = xr
+        c.prev_r[i] = xr
+        c.tmp_im[i] = 0.0
+        c.tmp_im[CONV_BLOCK + i] = 0.0
+    }
+    c.fft.transform(mut c.tmp_re[0u64..CONV_FFT], mut c.tmp_im[0u64..CONV_FFT], false)
+    for k in 0u64..CONV_BINS {
+        c.fdl_r_re[fdl_off + k] = c.tmp_re[k]
+        c.fdl_r_im[fdl_off + k] = c.tmp_im[k]
+    }
+
+    // 3. True-stereo complex spectral multiply-accumulate across active partitions
+    for k in 0u64..CONV_BINS {
+        c.acc_l_re[k] = 0.0
+        c.acc_l_im[k] = 0.0
+        c.acc_r_re[k] = 0.0
+        c.acc_r_im[k] = 0.0
+    }
+
+    let parts = c.active_parts
+    for p in 0u64..parts {
+        let slot = (pos + CONV_PARTS - p) & CONV_PART_MASK
+        let s_off = slot * CONV_BINS
+        let h_off = p * CONV_BINS
+        for k in 0u64..CONV_BINS {
+            let si = s_off + k
+            let hi = h_off + k
+            let xl_r = c.fdl_l_re[si]
+            let xl_i = c.fdl_l_im[si]
+            let xr_r = c.fdl_r_re[si]
+            let xr_i = c.fdl_r_im[si]
+
+            let hll_r = c.ir_ll_re[hi]
+            let hll_i = c.ir_ll_im[hi]
+            let hrl_r = c.ir_rl_re[hi]
+            let hrl_i = c.ir_rl_im[hi]
+            let hlr_r = c.ir_lr_re[hi]
+            let hlr_i = c.ir_lr_im[hi]
+            let hrr_r = c.ir_rr_re[hi]
+            let hrr_i = c.ir_rr_im[hi]
+
+            c.acc_l_re[k] += (xl_r * hll_r - xl_i * hll_i) + (xr_r * hrl_r - xr_i * hrl_i)
+            c.acc_l_im[k] += (xl_r * hll_i + xl_i * hll_r) + (xr_r * hrl_i + xr_i * hrl_r)
+            c.acc_r_re[k] += (xl_r * hlr_r - xl_i * hlr_i) + (xr_r * hrr_r - xr_i * hrr_i)
+            c.acc_r_im[k] += (xl_r * hlr_i + xl_i * hlr_r) + (xr_r * hrr_i + xr_i * hrr_r)
+        }
+    }
+
+    // 4. Mirror Hermitian conjugates and inverse FFT both channels
+    for k in 1u64..(CONV_BINS - 1u64) {
+        let mk = CONV_FFT - k
+        c.acc_l_re[mk] = c.acc_l_re[k]
+        c.acc_l_im[mk] = -c.acc_l_im[k]
+        c.acc_r_re[mk] = c.acc_r_re[k]
+        c.acc_r_im[mk] = -c.acc_r_im[k]
+    }
+    c.fft.transform(mut c.acc_l_re[0u64..CONV_FFT], mut c.acc_l_im[0u64..CONV_FFT], true)
+    c.fft.transform(mut c.acc_r_re[0u64..CONV_FFT], mut c.acc_r_im[0u64..CONV_FFT], true)
+
+    // 5. Write valid overlap-save tail [128..256) scaled by wet mix
+    let wet = c.wet
+    for i in 0u64..CONV_BLOCK {
+        let yl = c.acc_l_re[CONV_BLOCK + i] * wet
+        let yr = c.acc_r_re[CONV_BLOCK + i] * wet
+        buf[i] = std.simd.f64x2.from_array([yl, yr])
+    }
+
+    c.fdl_pos = (pos + 1u64) & CONV_PART_MASK
+}

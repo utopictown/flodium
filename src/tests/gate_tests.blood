@@ -194,3 +194,178 @@ test "phase1 transport mid-block loop split and automation curve accuracy" {
     // Backward seek (loop wrap) re-syncs O(1) cursor accurately
     assert std.f64.abs(lane.eval_at(250u64) - 0.25) < 1.0e-9
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_convolver_hot(mut c: flodium.dsp.StereoConvolver, mut buf: [simd<f64, 2>]) {
+    c.process_block(mut buf)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_instruments_hot(
+    mut va: flodium.dsp.VaSynth,
+    mut fm: flodium.dsp.FmSynth,
+    mut smp: flodium.dsp.StereoSampler,
+    mut b0: [simd<f64, 2>],
+    mut b1: [simd<f64, 2>],
+    mut b2: [simd<f64, 2>],
+) {
+    va.process_block(mut b0)
+    fm.process_block(mut b1)
+    smp.process_block(mut b2)
+}
+
+test "phase2 radix2 fft sine bin and fast_sin_turns accuracy" {
+    for i in 0u64..128u64 {
+        let t = i.to_f64() / 64.0
+        let fast = flodium.dsp.fast_sin_turns(t)
+        let exact = std.f64.sin(flodium.dsp.TWO_PI * t)
+        assert std.f64.abs(fast - exact) < 2.0e-6
+    }
+
+    let n: u64 = 1024u64
+    let fft = flodium.dsp.Radix2Fft.new(n)
+    let re = Vec.filled<f64>(n, 0.0)
+    let im = Vec.filled<f64>(n, 0.0)
+    let target_bin: u64 = 32u64
+    for i in 0u64..n {
+        re[i] = std.f64.cos(flodium.dsp.TWO_PI * target_bin.to_f64() * i.to_f64() / n.to_f64())
+    }
+    fft.transform(mut re[0u64..n], mut im[0u64..n], false)
+
+    let peak_mag: f64 = 0.0
+    let peak_bin: u64 = 0u64
+    let max_other: f64 = 0.0
+    for k in 0u64..(n >> 1u64) {
+        let mag = std.f64.sqrt(re[k] * re[k] + im[k] * im[k])
+        if mag > peak_mag {
+            peak_mag = mag
+            peak_bin = k
+        }
+        if k != target_bin && mag > max_other {
+            max_other = mag
+        }
+    }
+    assert peak_bin == target_bin
+    assert peak_mag > 511.0
+    assert max_other < 0.05 // > 80 dB SNR
+}
+
+test "phase2 zero-latency partitioned-fft convolver impulse accuracy and zero-alloc" {
+    let conv = flodium.dsp.StereoConvolver.new(48000.0)
+    conv.wet = 1.0
+    // Unit impulse at exact sample delay d = 300
+    let ir_l = Vec.filled<f32>(512u64, 0.0f32)
+    let ir_r = Vec.filled<f32>(512u64, 0.0f32)
+    ir_l[300] = 1.0f32
+    ir_r[300] = 1.0f32
+    conv.load_ir_with_cross(ir_l, ir_r, 0.0)
+
+    let buf = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+    let total_energy: f64 = 0.0
+    let found_pos: u64 = 0u64
+    let found_val: f64 = 0.0
+    let max_err: f64 = 0.0
+
+    for blk in 0u64..5u64 {
+        let z = std.simd.f64x2.splat(0.0)
+        for i in 0u64..128u64 { buf[i] = z }
+        if blk == 0u64 {
+            buf[0] = std.simd.f64x2.splat(1.0)
+        }
+        run_convolver_hot(mut conv, mut buf[0u64..128u64])
+        for i in 0u64..128u64 {
+            let sample_idx = blk * 128u64 + i
+            let v = std.simd.f64x2.lane(buf[i], 0u64)
+            let expected = if sample_idx == 300u64 { 1.0 } else { 0.0 }
+            let err = std.f64.abs(v - expected)
+            if err > max_err { max_err = err }
+            total_energy += v * v
+            if v > found_val {
+                found_val = v
+                found_pos = sample_idx
+            }
+        }
+    }
+
+    assert found_pos == 300u64
+    assert max_err < 1.0e-6
+    assert total_energy > 0.99
+}
+
+test "phase2 zero-alloc va_synth fm_synth sampler voices and decay" {
+    let va = flodium.dsp.VaSynth.new(48000.0)
+    let fm = flodium.dsp.FmSynth.new(48000.0)
+    let smp = flodium.dsp.StereoSampler.new(48000.0)
+
+    va.note_on(48u32, 0.9)
+    va.note_on(55u32, 0.8)
+    fm.note_on(60u32, 0.9)
+    fm.note_on(64u32, 0.8)
+    smp.note_on(60u32, 0.9)
+    smp.note_on(67u32, 0.8)
+
+    let b0 = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+    let b1 = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+    let b2 = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+
+    let e0: f64 = 0.0
+    let e1: f64 = 0.0
+    let e2: f64 = 0.0
+    for _ in 0u64..20u64 {
+        run_instruments_hot(mut va, mut fm, mut smp, mut b0[0u64..128u64], mut b1[0u64..128u64], mut b2[0u64..128u64])
+        for i in 0u64..128u64 {
+            let l0 = std.simd.f64x2.lane(b0[i], 0u64)
+            let l1 = std.simd.f64x2.lane(b1[i], 0u64)
+            let l2 = std.simd.f64x2.lane(b2[i], 0u64)
+            assert std.f64.is_finite(l0) && std.f64.is_finite(l1) && std.f64.is_finite(l2)
+            e0 += l0 * l0
+            e1 += l1 * l1
+            e2 += l2 * l2
+        }
+    }
+    assert e0 > 0.1 && e1 > 0.1 && e2 > 0.1
+
+    va.amp_r = 0.02
+    fm.amp_r = 0.02
+    smp.amp_r = 0.02
+    va.note_off(48u32); va.note_off(55u32)
+    fm.note_off(60u32); fm.note_off(64u32)
+    smp.note_off(60u32); smp.note_off(67u32)
+    for _ in 0u64..80u64 {
+        run_instruments_hot(mut va, mut fm, mut smp, mut b0[0u64..128u64], mut b1[0u64..128u64], mut b2[0u64..128u64])
+    }
+    assert !va.has_active_voices()
+    assert !fm.has_active_voices()
+    assert !smp.has_active_voices()
+}
+
+test "phase2 live audition while stopped and spectrum fft bins" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.transport.playing = false
+    eng.flags = flodium.dsp.FLAG_ALL | flodium.dsp.FLAG_CONVOLVER
+    eng.note_on(flodium.dsp.SRC_VA_SYNTH, 60u32, 0.9)
+
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    let tel = Vec.filled<f32>(flodium.dsp.TELEMETRY_FLOATS, 0.0f32)
+    let energy: f64 = 0.0
+
+    for _ in 0u64..20u64 {
+        let _ = eng.process_block(mut out_l, mut out_r)
+        for i in 0u64..128u64 {
+            assert std.f32.is_finite(out_l[i]) && std.f32.is_finite(out_r[i])
+            energy += out_l[i].to_f64() * out_l[i].to_f64()
+        }
+    }
+    let _ = eng.write_telemetry(mut tel)
+    assert energy > 1.0
+
+    let max_bin_db: f32 = -96.0f32
+    for b in 0u64..64u64 {
+        let db = tel[240u64 + b]
+        assert std.f32.is_finite(db)
+        if db > max_bin_db { max_bin_db = db }
+    }
+    assert max_bin_db > -60.0f32
+}
+

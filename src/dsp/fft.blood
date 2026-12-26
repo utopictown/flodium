@@ -1,0 +1,223 @@
+/// Zero-allocation in-place iterative Radix-2 Cooley-Tukey FFT &
+/// 64-bin logarithmic real-time Spectrum Analyzer (1024-pt Hann window, 512-sample hop).
+namespace flodium.dsp
+
+pub const SPEC_FFT_SIZE: u64 = 1024u64
+pub const SPEC_FFT_MASK: u64 = 1023u64
+pub const SPEC_HOP: u64 = 512u64
+pub const SPEC_BINS: u64 = 64u64
+
+pub struct Radix2Fft {
+    pub size: u64
+    pub log2_n: u64
+    pub bitrev: Vec<u64>
+    pub tw_re: Vec<f64>
+    pub tw_im: Vec<f64>
+}
+
+pub fn Radix2Fft.new(size: u64) -> Radix2Fft {
+    let n = if size < 2u64 { 2u64 } else { size }
+    let log2_n: u64 = 0u64
+    let tmp = n
+    while tmp > 1u64 {
+        tmp >>= 1u64
+        log2_n += 1u64
+    }
+
+    let bitrev = Vec.filled<u64>(n, 0u64)
+    for i in 0u64..n {
+        let rev: u64 = 0u64
+        let x = i
+        for _ in 0u64..log2_n {
+            rev = (rev << 1u64) | (x & 1u64)
+            x >>= 1u64
+        }
+        bitrev[i] = rev
+    }
+
+    let half = n >> 1u64
+    let tw_re = Vec.filled<f64>(half, 0.0)
+    let tw_im = Vec.filled<f64>(half, 0.0)
+    let inv_n = 1.0 / n.to_f64()
+    for k in 0u64..half {
+        let ang = -TWO_PI * k.to_f64() * inv_n
+        let (s, c) = std.f64.sin_cos(ang)
+        tw_re[k] = c
+        tw_im[k] = s
+    }
+
+    Radix2Fft {
+        size: n
+        log2_n
+        bitrev
+        tw_re
+        tw_im
+    }
+}
+
+/// Executes an in-place Radix-2 FFT (or inverse FFT when `inverse == true`).
+/// Strictly zero heap allocations; caller supplies pre-allocated `re` and `im` slices.
+pub fn Radix2Fft.transform(f: Radix2Fft, mut re: [f64], mut im: [f64], inverse: bool)
+requires re.len() == f.size && im.len() == f.size {
+    let n = f.size
+
+    if inverse {
+        for i in 0u64..n {
+            im[i] = -im[i]
+        }
+    }
+
+    // Bit-reversal permutation
+    for i in 0u64..n {
+        let j = f.bitrev[i]
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+    }
+
+    // Iterative Cooley-Tukey stages
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let step = n / len
+        let start: u64 = 0u64
+        while start < n {
+            let tw_idx: u64 = 0u64
+            for k in 0u64..half {
+                let wr = f.tw_re[tw_idx]
+                let wi = f.tw_im[tw_idx]
+                let a = start + k
+                let b = a + half
+                let br = re[b]
+                let bi = im[b]
+                let xr = br * wr - bi * wi
+                let xi = br * wi + bi * wr
+                let ar = re[a]
+                let ai = im[a]
+                re[a] = ar + xr
+                im[a] = ai + xi
+                re[b] = ar - xr
+                im[b] = ai - xi
+                tw_idx += step
+            }
+            start += len
+        }
+        len <<= 1u64
+    }
+
+    if inverse {
+        let inv_n = 1.0 / n.to_f64()
+        for i in 0u64..n {
+            re[i] *= inv_n
+            im[i] = -im[i] * inv_n
+        }
+    }
+}
+
+/// Real-time 64-band log-frequency FFT Spectrum Analyzer (20 Hz – 20 kHz, -96..0 dBFS).
+/// Uses a 1024-pt Hann window refreshed every 512 samples (~93.75 Hz @ 48 kHz) with zero allocs.
+pub struct SpectrumAnalyzer {
+    pub sample_rate: f64
+    pub ring: Vec<f64>
+    pub ring_pos: u64
+    pub hop_counter: u64
+    pub window: Vec<f64>
+    pub work_re: Vec<f64>
+    pub work_im: Vec<f64>
+    pub bin_edges: Vec<u64>
+    pub bins_db: Vec<f32>
+    pub fft: Radix2Fft
+}
+
+pub fn SpectrumAnalyzer.new(sample_rate: f64) -> SpectrumAnalyzer {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let window = Vec.filled<f64>(SPEC_FFT_SIZE, 0.0)
+    let denom = (SPEC_FFT_SIZE - 1u64).to_f64()
+    for i in 0u64..SPEC_FFT_SIZE {
+        window[i] = 0.5 * (1.0 - std.f64.cos(TWO_PI * i.to_f64() / denom))
+    }
+
+    let max_bin = SPEC_FFT_SIZE >> 1u64
+    let bin_edges = Vec.filled<u64>(SPEC_BINS + 1u64, 1u64)
+    let f_min = 20.0
+    let f_max = std.f64.min(20000.0, sr * 0.48)
+    let ratio = f_max / f_min
+    let inv_bins = 1.0 / SPEC_BINS.to_f64()
+    for i in 0u64..(SPEC_BINS + 1u64) {
+        let hz = f_min * std.f64.pow(ratio, i.to_f64() * inv_bins)
+        let b = std.f64.floor(hz * SPEC_FFT_SIZE.to_f64() / sr).to_u64()
+        let bc = if b < 1u64 { 1u64 } else if b > max_bin { max_bin } else { b }
+        bin_edges[i] = bc
+    }
+
+    SpectrumAnalyzer {
+        sample_rate: sr
+        ring: Vec.filled<f64>(SPEC_FFT_SIZE, 0.0)
+        ring_pos: 0u64
+        hop_counter: 0u64
+        window
+        work_re: Vec.filled<f64>(SPEC_FFT_SIZE, 0.0)
+        work_im: Vec.filled<f64>(SPEC_FFT_SIZE, 0.0)
+        bin_edges
+        bins_db: Vec.filled<f32>(SPEC_BINS, -96.0f32)
+        fft: Radix2Fft.new(SPEC_FFT_SIZE)
+    }
+}
+
+/// Appends stereo frames (mono-folded `0.5 * (L + R)`) and triggers a zero-alloc FFT every 512 samples.
+pub fn SpectrumAnalyzer.push_block(mut sp: SpectrumAnalyzer, buf: [simd<f64, 2>]) {
+    let n = buf.len()
+    let rp = sp.ring_pos
+    let hop = sp.hop_counter
+    for i in 0u64..n {
+        let v = buf[i]
+        let mono = 0.5 * (std.simd.f64x2.lane(v, 0u64) + std.simd.f64x2.lane(v, 1u64))
+        sp.ring[rp] = mono
+        rp = (rp + 1u64) & SPEC_FFT_MASK
+        hop += 1u64
+    }
+    sp.ring_pos = rp
+
+    if hop < SPEC_HOP {
+        sp.hop_counter = hop
+        return
+    }
+    sp.hop_counter = hop - SPEC_HOP
+
+    // Copy ring chronologically with Hann window
+    for i in 0u64..SPEC_FFT_SIZE {
+        let idx = (rp + i) & SPEC_FFT_MASK
+        sp.work_re[i] = sp.ring[idx] * sp.window[i]
+        sp.work_im[i] = 0.0
+    }
+
+    sp.fft.transform(mut sp.work_re[0u64..SPEC_FFT_SIZE], mut sp.work_im[0u64..SPEC_FFT_SIZE], false)
+
+    // Compensate Hann coherent gain (~0.5) * 2 / N = 4 / N
+    let scale = 4.0 / SPEC_FFT_SIZE.to_f64()
+    for b in 0u64..SPEC_BINS {
+        let k0 = sp.bin_edges[b]
+        let k1 = sp.bin_edges[b + 1u64]
+        let end = if k1 > k0 { k1 } else { k0 + 1u64 }
+        let max_mag_sq = 0.0
+        for k in k0..end {
+            if k < SPEC_FFT_SIZE {
+                let re = sp.work_re[k]
+                let im = sp.work_im[k]
+                let m2 = re * re + im * im
+                if m2 > max_mag_sq { max_mag_sq = m2 }
+            }
+        }
+        let mag = std.f64.sqrt(max_mag_sq) * scale
+        let db = if mag > 1.0e-5 { fast_lin_to_db(mag) } else { -96.0 }
+        let target = std.f64.clamp(db, -96.0, 0.0).to_f32()
+        let prev = sp.bins_db[b]
+        let coeff = if target > prev { 0.65f32 } else { 0.18f32 }
+        sp.bins_db[b] = prev + coeff * (target - prev)
+    }
+}

@@ -93,3 +93,104 @@ pub fn equal_power_pan(pan: f64) -> (f64, f64) {
     let (s, c) = std.f64.sin_cos(angle)
     (c, s)
 }
+
+/// Converts MIDI note number (0..127, A4 = 69 -> 440 Hz) to frequency in Hz.
+@inline(always)
+pub fn midi_to_hz(note: u32) -> f64 {
+    440.0 * std.f64.pow(2.0, (note.to_f64() - 69.0) / 12.0)
+}
+
+/// Fast libc-free sine in turns (phase `t` where `1.0` = `2*pi`).
+/// Folds into [-0.25, 0.25] and evaluates a 9th-order Taylor/odd polynomial (< 1e-6 max error).
+@inline(always)
+pub fn fast_sin_turns(t: f64) -> f64 {
+    let x = t - std.f64.floor(t)
+    // Fold [0, 1) -> [-0.25, 0.25]
+    let u = if x < 0.25 {
+        x
+    } else if x < 0.75 {
+        0.5 - x
+    } else {
+        x - 1.0
+    }
+    let rad = u * TWO_PI
+    let r2 = rad * rad
+    rad * (1.0 + r2 * (-0.166_666_666_666_666_66 + r2 * (0.008_333_333_333_333_333 + r2 * (-0.000_198_412_698_412_698_4 + r2 * (0.000_002_755_731_922_398_589_3 - r2 * 0.000_000_025_052_108_385_441_72)))))
+}
+
+/// 4-point Catmull-Rom cubic interpolation for artifact-free fractional sample playback.
+@inline(always)
+pub fn hermite4(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
+    let c0 = y1
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Compact envelope stage & state shared across VA Synth, FM Synth, and Stereo Sampler.
+@derive(Copy, Eq)
+pub enum EnvStage {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+@derive(Copy)
+pub struct AdsrState {
+    pub level: f64
+    pub stage: EnvStage
+}
+
+pub fn AdsrState.idle() -> AdsrState {
+    AdsrState { level: 0.0, stage: .Idle }
+}
+
+pub fn AdsrState.trigger(mut e: AdsrState) {
+    e.stage = .Attack
+}
+
+pub fn AdsrState.release(mut e: AdsrState) {
+    if e.stage != .Idle {
+        e.stage = .Release
+    }
+}
+
+/// Advances ADSR envelope by one sample using attack/decay/release seconds and sustain [0, 1].
+@inline(always)
+pub fn AdsrState.tick(mut e: AdsrState, att_s: f64, dec_s: f64, sus: f64, rel_s: f64, sr: f64) -> f64 {
+    match e.stage {
+        .Idle => 0.0,
+        .Attack => {
+            let inc = 1.0 / std.f64.max(1.0, att_s * sr)
+            e.level += inc
+            if e.level >= 1.0 {
+                e.level = 1.0
+                e.stage = .Decay
+            }
+            e.level
+        }
+        .Decay => {
+            let c = one_pole_coeff(std.f64.max(0.5, dec_s * 1000.0 * 0.25), sr)
+            e.level = e.level + c * (sus - e.level)
+            if std.f64.abs(e.level - sus) < 1.0e-4 {
+                e.level = sus
+                e.stage = .Sustain
+            }
+            e.level
+        }
+        .Sustain => sus,
+        .Release => {
+            let c = one_pole_coeff(std.f64.max(0.5, rel_s * 1000.0 * 0.25), sr)
+            e.level = e.level + c * (0.0 - e.level)
+            if e.level < 1.0e-4 {
+                e.level = 0.0
+                e.stage = .Idle
+            }
+            e.level
+        }
+    }
+}
+

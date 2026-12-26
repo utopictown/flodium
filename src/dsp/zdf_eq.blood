@@ -205,3 +205,20 @@ pub fn StereoEq4.process_block(mut s: StereoEq4, mut buf: [simd<f64, 2>]) {
     s.b2.process_block(mut buf)
     s.b3.process_block(mut buf)
 }
+
+pub fn svf_mode_from_u32(m: u32) -> SvfMode {
+    if m == 1u32 { .HighPass }
+    else if m == 2u32 { .LowShelf }
+    else if m == 3u32 { .Bell }
+    else if m == 4u32 { .HighShelf }
+    else if m == 5u32 { .LowPass }
+    else { .Bypass }
+}
+
+pub fn StereoEq4.set_band(mut eq: StereoEq4, band: u32, mode: SvfMode, freq_hz: f64, q: f64, gain_db: f64, sr: f64) {
+    if band == 0u32 { eq.b0.set_params(mode, freq_hz, q, gain_db, sr) }
+    else if band == 1u32 { eq.b1.set_params(mode, freq_hz, q, gain_db, sr) }
+    else if band == 2u32 { eq.b2.set_params(mode, freq_hz, q, gain_db, sr) }
+    else if band == 3u32 { eq.b3.set_params(mode, freq_hz, q, gain_db, sr) }
+}
+
