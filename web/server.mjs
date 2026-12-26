@@ -8,8 +8,8 @@ const rootDir = path.resolve(__dirname, '..');
 const webDir = __dirname;
 const distDir = path.resolve(rootDir, 'dist');
 
-const PORT = Number(process.env.PORT || 4173);
-const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : (process.env.HOST || '127.0.0.1');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -48,10 +48,14 @@ const server = http.createServer((req, res) => {
     }
     const ext = path.extname(filePath);
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
     fs.createReadStream(filePath).pipe(res);
   });
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Flodium Phase-0 Proof Server (COOP/COEP isolated) listening at http://${HOST}:${PORT}`);
+  console.log(`Flodium DAW server (COOP/COEP isolated) listening at http://localhost:${PORT}`);
 });

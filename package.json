@@ -1,0 +1,10 @@
+{
+  "name": "flodium",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Flodium — Blood WASM SIMD128 Pro Web DAW",
+  "scripts": {
+    "start": "node web/server.mjs"
+  }
+}
