@@ -1,0 +1,58 @@
+/// Zero-allocation SIMD128 (`simd<f64, 2>`) stereo sample-accurate delay line
+/// for Automatic Plugin Delay Compensation (PDC) and lookahead alignment.
+namespace flodium.dsp
+
+/// Maximum PDC compensation per node: 4096 samples (~85.3 ms @ 48 kHz).
+pub const PDC_CAP: u64 = 4096u64
+pub const PDC_MASK: u64 = 4095u64
+
+pub struct StereoDelayLine {
+    pub ring: Vec<simd<f64, 2>>
+    pub write_pos: u64
+    pub delay_samples: u64
+}
+
+pub fn StereoDelayLine.new() -> StereoDelayLine {
+    StereoDelayLine {
+        ring: Vec.filled<simd<f64, 2>>(PDC_CAP, std.simd.f64x2.splat(0.0))
+        write_pos: 0u64
+        delay_samples: 0u64
+    }
+}
+
+pub fn StereoDelayLine.set_delay(mut s: StereoDelayLine, samples: u64) {
+    let clamped = if samples >= PDC_CAP { PDC_CAP - 1u64 } else { samples }
+    if clamped != s.delay_samples {
+        s.delay_samples = clamped
+        s.reset()
+    }
+}
+
+pub fn StereoDelayLine.reset(mut s: StereoDelayLine) {
+    let z = std.simd.f64x2.splat(0.0)
+    let n = s.ring.len()
+    for i in 0u64..n {
+        s.ring[i] = z
+    }
+    s.write_pos = 0u64
+}
+
+/// Applies exact `delay_samples` stereo delay in-place. Zero-cost early return when delay == 0.
+@inline
+pub fn StereoDelayLine.process_block(mut s: StereoDelayLine, mut buf: [simd<f64, 2>]) {
+    let d = s.delay_samples
+    if d == 0u64 {
+        return
+    }
+    let wp = s.write_pos
+    let n = buf.len()
+    for i in 0u64..n {
+        let inp = buf[i]
+        let rp = (wp + PDC_CAP - d) & PDC_MASK
+        let out = s.ring[rp]
+        s.ring[wp & PDC_MASK] = inp
+        buf[i] = out
+        wp = (wp + 1u64) & PDC_MASK
+    }
+    s.write_pos = wp
+}

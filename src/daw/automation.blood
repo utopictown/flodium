@@ -1,0 +1,173 @@
+/// Sample-Accurate Automation Engine with O(1) amortized playback cursor.
+/// Supports Step, Linear, Smooth (Hermite S-curve), and Exponential curves with 0 allocations.
+namespace flodium.daw
+
+pub const MAX_AUTO_LANES: u64 = 32u64
+pub const MAX_AUTO_POINTS: u64 = 64u64
+
+@derive(Copy, Eq)
+pub enum CurveType {
+    Step,
+    Linear,
+    Smooth,
+    Exp,
+}
+
+@derive(Copy, Eq)
+pub enum AutoTarget {
+    None,
+    TrackGain,
+    TrackPan,
+    TrackSend0,
+    BusGain,
+    MasterGain,
+}
+
+@derive(Copy)
+pub struct AutoPoint {
+    pub sample_pos: u64
+    pub value: f64
+    pub curve: CurveType
+}
+
+pub struct AutomationLane {
+    pub enabled: bool
+    pub target: AutoTarget
+    pub node_idx: u32
+    pub len: u64
+    pub cursor: u64
+    pub points: Vec<AutoPoint>
+}
+
+pub fn AutomationLane.empty() -> AutomationLane {
+    let zero_pt = AutoPoint { sample_pos: 0u64, value: 0.0, curve: .Linear }
+    AutomationLane {
+        enabled: false
+        target: .None
+        node_idx: 0u32
+        len: 0u64
+        cursor: 0u64
+        points: Vec.filled<AutoPoint>(MAX_AUTO_POINTS, zero_pt)
+    }
+}
+
+pub fn AutomationLane.clear(mut lane: AutomationLane) {
+    lane.len = 0u64
+    lane.cursor = 0u64
+    lane.enabled = false
+    lane.target = .None
+}
+
+/// Inserts or updates a breakpoint keeping `points[0..len]` sorted by `sample_pos` (zero alloc).
+pub fn AutomationLane.upsert_point(mut lane: AutomationLane, sample_pos: u64, value: f64, curve: CurveType) -> bool {
+    let n = lane.len
+    // Overwrite if exact timestamp exists
+    for i in 0u64..n {
+        if lane.points[i].sample_pos == sample_pos {
+            lane.points[i] = AutoPoint { sample_pos, value, curve }
+            return true
+        }
+    }
+    if n >= MAX_AUTO_POINTS {
+        return false
+    }
+    // Find sorted insertion index
+    let pos: u64 = n
+    for i in 0u64..n {
+        if sample_pos < lane.points[i].sample_pos {
+            pos = i
+            break
+        }
+    }
+    // Shift right in-place
+    let k = n
+    while k > pos {
+        lane.points[k] = lane.points[k - 1u64]
+        k -= 1u64
+    }
+    lane.points[pos] = AutoPoint { sample_pos, value, curve }
+    lane.len = n + 1u64
+    lane.cursor = 0u64
+    true
+}
+
+/// Evaluates the exact automation value at `sample_pos` with O(1) amortized sequential cursor.
+@inline
+pub fn AutomationLane.eval_at(mut lane: AutomationLane, sample_pos: u64) -> f64 {
+    let n = lane.len
+    if n == 0u64 {
+        return 0.0
+    }
+    if sample_pos <= lane.points[0].sample_pos {
+        lane.cursor = 0u64
+        return lane.points[0].value
+    }
+    let last = n - 1u64
+    if sample_pos >= lane.points[last].sample_pos {
+        lane.cursor = last
+        return lane.points[last].value
+    }
+
+    // Re-sync cursor if transport jumped backwards (loop wrap / seek)
+    let c = lane.cursor
+    if c >= last || sample_pos < lane.points[c].sample_pos {
+        // Binary search in [0..last]
+        let lo: u64 = 0u64
+        let hi: u64 = last
+        while lo + 1u64 < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if lane.points[mid].sample_pos <= sample_pos {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        c = lo
+    } else {
+        while c + 1u64 < last && lane.points[c + 1u64].sample_pos <= sample_pos {
+            c += 1u64
+        }
+    }
+    lane.cursor = c
+
+    let p0 = lane.points[c]
+    let p1 = lane.points[c + 1u64]
+    let span = p1.sample_pos - p0.sample_pos
+    if span == 0u64 {
+        return p1.value
+    }
+    let t = (sample_pos - p0.sample_pos).to_f64() / span.to_f64()
+
+    match p0.curve {
+        .Step => p0.value,
+        .Linear => p0.value + (p1.value - p0.value) * t,
+        .Smooth => {
+            let s = t * t * (3.0 - 2.0 * t)
+            p0.value + (p1.value - p0.value) * s
+        }
+        .Exp => {
+            let s = t * t
+            p0.value + (p1.value - p0.value) * s
+        }
+    }
+}
+
+/// Evaluates `buf.len()` sample-accurate values starting at `start_sample` into `out`.
+pub fn AutomationLane.fill_block(mut lane: AutomationLane, start_sample: u64, mut out: [f64]) {
+    let n = out.len()
+    for i in 0u64..n {
+        out[i] = lane.eval_at(start_sample + i)
+    }
+}
+
+pub struct AutomationBank {
+    pub lanes: Vec<AutomationLane>
+}
+
+pub fn AutomationBank.new() -> AutomationBank {
+    let lanes = Vec.with_capacity<AutomationLane>(MAX_AUTO_LANES)
+    for _ in 0u64..MAX_AUTO_LANES {
+        lanes.push(AutomationLane.empty())
+    }
+    AutomationBank { lanes }
+}

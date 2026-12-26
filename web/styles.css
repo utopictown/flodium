@@ -2,7 +2,9 @@
   --bg-void: #0B0F10;
   --bg-surface: #111718;
   --bg-elevated: #172022;
+  --bg-strip: #131B1D;
   --border: #223033;
+  --border-hi: #2E4347;
   --text-primary: #E6F4F1;
   --text-muted: #7F9A95;
   --mint: #3FE0B5;
@@ -27,36 +29,42 @@ html, body {
   background: var(--bg-void);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 12px;
   -webkit-font-smoothing: antialiased;
 }
 
 .app {
   display: grid;
-  grid-template-rows: 48px 1fr 122px;
+  grid-template-rows: 48px 1fr 224px;
   height: 100vh;
   width: 100vw;
+}
+
+.app.dock-collapsed {
+  grid-template-rows: 48px 1fr 34px;
 }
 
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 16px;
+  padding: 0 12px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
-  gap: 16px;
+  gap: 10px;
+  overflow-x: auto;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .brand-dot {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 2px;
   background: var(--mint);
 }
@@ -65,36 +73,40 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.08em;
   font-size: 13px;
-  color: var(--text-primary);
 }
 
-.brand-tag {
+.clock-box {
   font-family: var(--font-mono);
-  font-size: 11px;
-  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  background: var(--bg-void);
+  border: 1px solid var(--border);
   border-radius: 3px;
-  background: var(--mint-dim);
   color: var(--mint-bright);
-  border: 1px solid #24544A;
+  letter-spacing: 0.04em;
+  min-width: 96px;
+  text-align: center;
 }
 
 .transport {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 button {
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 6px 12px;
-  border-radius: 4px;
+  padding: 5px 9px;
+  border-radius: 3px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
   cursor: pointer;
-  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+  white-space: nowrap;
 }
 
 button:hover {
@@ -117,11 +129,29 @@ button.toggle.active {
   color: var(--mint-bright);
 }
 
+button.mute-btn.active {
+  background: rgba(255, 94, 108, 0.18);
+  border-color: var(--coral);
+  color: var(--coral);
+}
+
+button.solo-btn.active {
+  background: rgba(244, 193, 82, 0.18);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+button.pol-btn.active {
+  background: var(--mint-dim);
+  border-color: var(--mint);
+  color: var(--mint-bright);
+}
+
 .control-group {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
+  padding-left: 8px;
   border-left: 1px solid var(--border);
 }
 
@@ -134,7 +164,18 @@ button.toggle.active {
 
 input[type="range"] {
   accent-color: var(--mint);
-  width: 88px;
+  width: 68px;
+  cursor: pointer;
+}
+
+select {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  background: var(--bg-void);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 2px 4px;
   cursor: pointer;
 }
 
@@ -164,24 +205,183 @@ input[type="range"] {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
-  background: rgba(11, 15, 16, 0.82);
+  background: rgba(11, 15, 16, 0.84);
   border: 1px solid var(--border);
   padding: 4px 8px;
   border-radius: 3px;
   pointer-events: none;
 }
 
+.bottom-dock {
+  display: grid;
+  grid-template-rows: 34px 1fr;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  background: var(--bg-void);
+  border-bottom: 1px solid var(--border);
+}
+
+.dock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dock-tab {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 4px 10px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.dock-tab.active {
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--mint-bright);
+}
+
+.dock-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dock-pane {
+  display: none;
+  height: 100%;
+  overflow: hidden;
+}
+
+.dock-pane.active {
+  display: flex;
+}
+
+/* Mixer & Routing Console */
+.mixer-scroll {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  background: var(--bg-void);
+  gap: 1px;
+}
+
+.strip {
+  flex: 0 0 144px;
+  background: var(--bg-strip);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  border-right: 1px solid var(--border);
+}
+
+.strip.bus-strip {
+  background: #101A1B;
+  border-top: 2px solid var(--mint-dim);
+}
+
+.strip.master-strip {
+  background: #122120;
+  border-top: 2px solid var(--mint);
+}
+
+.strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.strip-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.strip-pdc {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--mint);
+}
+
+.strip-btns {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+
+.strip-btns button {
+  flex: 1;
+  padding: 2px 0;
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+.strip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 3px;
+}
+
+.strip-row span {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.strip-row input[type="range"] {
+  width: 78px;
+}
+
+.strip-row select {
+  width: 82px;
+}
+
+.strip-meter {
+  height: 5px;
+  width: 100%;
+  background: var(--bg-void);
+  border-radius: 2px;
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.strip-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--mint);
+}
+
+/* Performance Gate HUD Grid */
 .gate-dock {
   display: grid;
+  width: 100%;
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 1px;
   background: var(--border);
-  border-top: 1px solid var(--border);
 }
 
 .metric-card {
   background: var(--bg-surface);
-  padding: 12px 14px;
+  padding: 14px 14px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;

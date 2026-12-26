@@ -1,5 +1,5 @@
-/// Phase-0 Performance Gate & DSP Invariant Tests for Flodium.
-/// Enforces ZERO heap allocations and ZERO buffer copies inside the 64-track real-time callback.
+/// Phase-0 & Phase-1 Performance Gate, PDC Phase-Coherence, DAG, Sidechain, Transport & Automation Tests.
+/// Enforces ZERO heap allocations and ZERO buffer copies inside the real-time 64-track + 8-bus callback.
 namespace flodium.tests
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -22,13 +22,11 @@ test "phase0 zero-alloc 64-track stereo process_block budget" {
     let out_r = Vec.filled<f32>(128u64, 0.0f32)
     let tel = Vec.filled<f32>(flodium.dsp.TELEMETRY_FLOATS, 0.0f32)
 
-    // Warm up 16 blocks to fill limiter lookahead and reverb lines
     for _ in 0u64..16u64 {
         let n = run_hot_block(mut eng, mut out_l, mut out_r, mut tel)
         assert n == 128u32
     }
 
-    // Verify 64 more blocks under strict @budget(max_heap_allocs: 0, max_buffer_copies: 0)
     let energy: f64 = 0.0
     let max_abs: f32 = 0.0f32
     for _ in 0u64..64u64 {
@@ -47,12 +45,11 @@ test "phase0 zero-alloc 64-track stereo process_block budget" {
         }
     }
 
-    // Audio must be non-silent and strictly brickwall-limited under -0.1 dBTP (~0.9886)
     assert energy > 10.0
     assert max_abs <= 0.990f32
-    // Telemetry sanity: LUFS should be finite and within real musical range
     assert tel[3] > -50.0f32 && tel[3] < 0.0f32
     assert tel[5] == 64.0f32
+    assert tel[15] == 8.0f32
 }
 
 test "phase0 zero-alloc WASM C-ABI handle path" {
@@ -80,4 +77,120 @@ test "fast_log2 and fast_exp2 accuracy within 0.01 dB" {
         let roundtrip = flodium.dsp.fast_db_to_lin(fast_db)
         assert std.f64.abs(roundtrip - v) / v < 0.003
     }
+}
+
+test "phase1 automatic PDC exact impulse phase cancellation" {
+    // Track 0: 0 samples device latency, polarity +1, routed direct to Master
+    // Track 1: 64 samples device latency, polarity -1, routed through Bus 0 (+37 samples latency = 101 total)
+    // Auto-PDC MUST delay Track 0 by exact 101 samples so both impulses arrive at sample 101 and cancel to 0!
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.set_active_tracks(2u64)
+    eng.flags = 0u32 // disable reverb/limiter so we test raw summing coherence
+    eng.master_gain_target = 1.0
+    eng.master_gain_smooth = 1.0
+
+    eng.tracks[0].impulse_mode = true
+    eng.tracks[0].gain_target = 0.5
+    eng.tracks[0].send0_level = 0.0
+    eng.tracks[0].output_bus = flodium.dsp.BUS_MASTER
+
+    eng.tracks[1].impulse_mode = true
+    eng.tracks[1].gain_target = 0.5
+    eng.tracks[1].send0_level = 0.0
+    eng.tracks[1].polarity_inv = true
+    eng.tracks[1].output_bus = 0u32
+    let _ = eng.set_track_latency(1u64, 64u64)
+
+    eng.buses[0].gain_target = 1.0
+    eng.buses[0].gain_smooth = 1.0
+    let _ = eng.set_bus_latency(0u64, 37u64)
+    assert eng.rebuild_graph()
+
+    assert eng.tracks[0].pdc_delay_samples == 101u64
+    assert eng.tracks[1].pdc_delay_samples == 0u64
+    assert eng.buses[0].pdc_delay_samples == 0u64
+    assert eng.schedule.master_in_lat == 101u64
+
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    let max_residual: f32 = 0.0f32
+    for _ in 0u64..4u64 {
+        let _ = eng.process_block(mut out_l, mut out_r)
+        for i in 0u64..128u64 {
+            let a = std.f32.max(std.f32.abs(out_l[i]), std.f32.abs(out_r[i]))
+            if a > max_residual { max_residual = a }
+        }
+    }
+    // Exact sample-aligned phase cancellation!
+    assert max_residual < 1.0e-6f32
+}
+
+test "phase1 DAG cycle rejection and multi-hop bus ordering" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    // Valid multi-hop chain: Bus 2 -> Bus 1 -> Bus 0 -> Master
+    assert eng.set_bus_output(2u64, 1u32)
+    assert eng.set_bus_output(1u64, 0u32)
+    assert eng.set_bus_output(0u64, flodium.dsp.BUS_MASTER)
+
+    // Cycle attempt: Bus 0 -> Bus 2 MUST be rejected, keeping Bus 0 -> Master intact
+    assert !eng.set_bus_output(0u64, 2u32)
+    assert eng.buses[0].output_bus == flodium.dsp.BUS_MASTER
+
+    // Self-loop attempt: Bus 3 -> Bus 3 MUST be rejected
+    assert !eng.set_bus_output(3u64, 3u32)
+    assert eng.buses[3].output_bus == flodium.dsp.BUS_MASTER
+}
+
+test "phase1 external stereo sidechain ducking and solo-in-place" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.set_active_tracks(2u64)
+    eng.flags = flodium.dsp.FLAG_COMP
+    eng.tracks[0].gain_target = 0.8
+    eng.tracks[0].gain_smooth = 0.8
+    eng.tracks[1].gain_target = 0.2
+    eng.tracks[1].gain_smooth = 0.2
+    eng.tracks[1].comp = flodium.dsp.StereoCompressor.new(48000.0, -30.0, 8.0, 2.0, 1.0, 40.0, 0.0)
+    // Route Track 0 as external sidechain key for Track 1
+    assert eng.set_track_sidechain(1u64, 0u32)
+
+    let out_l = Vec.filled<f32>(128u64, 0.0f32)
+    let out_r = Vec.filled<f32>(128u64, 0.0f32)
+    for _ in 0u64..12u64 {
+        let _ = eng.process_block(mut out_l, mut out_r)
+    }
+    // Track 1 must experience real gain reduction driven by Track 0's loud sidechain key
+    assert eng.tracks[1].comp.gain_reduction_db > 3.0
+
+    // Solo Track 0 -> Track 1 must silence cleanly via Solo-In-Place
+    eng.set_track_solo(0u64, true)
+    for _ in 0u64..40u64 {
+        let _ = eng.process_block(mut out_l, mut out_r)
+    }
+    assert eng.tracks[0].peak_l > 0.05
+    assert eng.tracks[1].peak_l < 0.01
+}
+
+test "phase1 transport mid-block loop split and automation curve accuracy" {
+    let tr = flodium.daw.Transport.new(48000.0)
+    tr.loop_enabled = true
+    tr.loop_start = 1000u64
+    tr.loop_end = 1100u64
+    tr.seek(1060u64)
+
+    let sp = tr.advance_spans(128u64)
+    assert sp.count == 2u32
+    assert sp.start0 == 1060u64 && sp.len0 == 40u64
+    assert sp.start1 == 1000u64 && sp.len1 == 88u64
+    assert tr.sample_pos == 1088u64
+
+    let lane = flodium.daw.AutomationLane.empty()
+    assert lane.upsert_point(0u64, 0.0, .Linear)
+    assert lane.upsert_point(1000u64, 1.0, .Smooth)
+    assert lane.upsert_point(2000u64, 0.0, .Step)
+
+    assert std.f64.abs(lane.eval_at(500u64) - 0.5) < 1.0e-9
+    // Midpoint of Smooth Hermite S-curve is exact 0.5
+    assert std.f64.abs(lane.eval_at(1500u64) - 0.5) < 1.0e-9
+    // Backward seek (loop wrap) re-syncs O(1) cursor accurately
+    assert std.f64.abs(lane.eval_at(250u64) - 0.25) < 1.0e-9
 }

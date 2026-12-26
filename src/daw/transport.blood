@@ -1,0 +1,178 @@
+/// Sample-accurate DAW Transport Clock, mid-block loop splitter, and synthesized metronome.
+/// Guarantees zero sample jitter on loop wraps and beat boundaries with zero heap allocations.
+namespace flodium.daw
+
+/// Describes 1 or 2 contiguous timeline spans inside a single audio render quantum
+/// when loop wraparound occurs mid-block.
+@derive(Copy, Eq)
+pub struct BlockSpans {
+    pub count: u32
+    pub start0: u64
+    pub len0: u64
+    pub start1: u64
+    pub len1: u64
+}
+
+pub struct Transport {
+    pub sample_rate: f64
+    pub bpm: f64
+    pub time_sig_num: u32
+    pub time_sig_den: u32
+    pub playing: bool
+    pub sample_pos: u64
+    pub loop_enabled: bool
+    pub loop_start: u64
+    pub loop_end: u64
+    pub metronome_enabled: bool
+    pub metronome_gain: f64
+    pub click_env: f64
+    pub click_phase: f64
+    pub click_freq: f64
+    pub last_beat_idx: i64
+}
+
+pub fn Transport.new(sample_rate: f64) -> Transport {
+    let sr = if sample_rate < 8000.0 { 48000.0 } else { sample_rate }
+    let bpm = 124.0
+    let spb = (sr * 60.0) / bpm
+    // Default 4-bar loop (16 beats)
+    let loop_end = (spb * 16.0).to_u64()
+    Transport {
+        sample_rate: sr
+        bpm
+        time_sig_num: 4u32
+        time_sig_den: 4u32
+        playing: true
+        sample_pos: 0u64
+        loop_enabled: true
+        loop_start: 0u64
+        loop_end
+        metronome_enabled: false
+        metronome_gain: 0.25
+        click_env: 0.0
+        click_phase: 0.0
+        click_freq: 1760.0
+        last_beat_idx: -1i64
+    }
+}
+
+@inline
+pub fn Transport.samples_per_beat(t: Transport) -> f64 {
+    (t.sample_rate * 60.0) / t.bpm
+}
+
+pub fn Transport.set_bpm(mut t: Transport, bpm: f64) {
+    let clamped = std.f64.clamp(bpm, 30.0, 300.0)
+    let old_spb = t.samples_per_beat()
+    let beat_loop_start = t.loop_start.to_f64() / old_spb
+    let beat_loop_end = t.loop_end.to_f64() / old_spb
+    t.bpm = clamped
+    let new_spb = t.samples_per_beat()
+    t.loop_start = (beat_loop_start * new_spb).to_u64()
+    let new_end = (beat_loop_end * new_spb).to_u64()
+    t.loop_end = if new_end > t.loop_start + 128u64 { new_end } else { t.loop_start + 128u64 }
+}
+
+pub fn Transport.set_loop_beats(mut t: Transport, start_beat: f64, end_beat: f64) {
+    let spb = t.samples_per_beat()
+    let sb = if start_beat < 0.0 { 0.0 } else { start_beat }
+    let eb = if end_beat <= sb + 0.25 { sb + 4.0 } else { end_beat }
+    t.loop_start = (sb * spb).to_u64()
+    t.loop_end = (eb * spb).to_u64()
+}
+
+pub fn Transport.seek(mut t: Transport, sample: u64) {
+    t.sample_pos = sample
+    t.last_beat_idx = -1i64
+    t.click_env = 0.0
+}
+
+/// Splits `frames` into 1 or 2 exact spans respecting `loop_start..loop_end` and advances `sample_pos`.
+pub fn Transport.advance_spans(mut t: Transport, frames: u64) -> BlockSpans {
+    if frames == 0u64 {
+        return BlockSpans { count: 0u32, start0: t.sample_pos, len0: 0u64, start1: 0u64, len1: 0u64 }
+    }
+    let pos = t.sample_pos
+    if t.loop_enabled && t.loop_end > t.loop_start {
+        let loop_len = t.loop_end - t.loop_start
+        if pos >= t.loop_start && pos < t.loop_end && pos + frames > t.loop_end {
+            let first = t.loop_end - pos
+            let rem = frames - first
+            let second = if rem > loop_len { loop_len } else { rem }
+            t.sample_pos = t.loop_start + second
+            return BlockSpans {
+                count: 2u32
+                start0: pos
+                len0: first
+                start1: t.loop_start
+                len1: second
+            }
+        }
+        if pos + frames == t.loop_end {
+            t.sample_pos = t.loop_start
+            return BlockSpans {
+                count: 1u32
+                start0: pos
+                len0: frames
+                start1: 0u64
+                len1: 0u64
+            }
+        }
+    }
+    t.sample_pos = pos + frames
+    BlockSpans {
+        count: 1u32
+        start0: pos
+        len0: frames
+        start1: 0u64
+        len1: 0u64
+    }
+}
+
+/// Renders sample-accurate metronome clicks into a stereo span buffer (`mix_bus`).
+pub fn Transport.render_metronome(mut t: Transport, start_sample: u64, mut bus: [simd<f64, 2>]) {
+    if !t.metronome_enabled {
+        return
+    }
+    let n = bus.len()
+    let spb = t.samples_per_beat()
+    let inv_spb = 1.0 / spb
+    let inv_sr = 1.0 / t.sample_rate
+    let num = if t.time_sig_num == 0u32 { 4u64 } else { t.time_sig_num.to_u64() }
+    let env_decay = std.f64.exp(-1.0 / (0.018 * t.sample_rate))
+    let gain = t.metronome_gain
+    let env = t.click_env
+    let ph = t.click_phase
+    let freq = t.click_freq
+    let last_b = t.last_beat_idx
+
+    for i in 0u64..n {
+        let s = start_sample + i
+        let beat_idx = std.f64.floor(s.to_f64() * inv_spb).to_i64()
+        if beat_idx != last_b {
+            last_b = beat_idx
+            let is_downbeat = (beat_idx.to_u64() % num) == 0u64
+            freq = if is_downbeat { 1760.0 } else { 1174.66 }
+            env = 1.0
+            ph = 0.0
+        }
+        if env > 1.0e-5 {
+            let click = std.f64.sin(flodium.dsp.TWO_PI * ph) * env * gain
+            ph += freq * inv_sr
+            if ph >= 1.0 { ph -= 1.0 }
+            env *= env_decay
+            bus[i] = std.simd.f64x2.add(bus[i], std.simd.f64x2.splat(click))
+        }
+    }
+
+    t.click_env = env
+    t.click_phase = ph
+    t.click_freq = freq
+    t.last_beat_idx = last_b
+}
+
+/// Returns current musical position as continuous beats (e.g., 4.5 = Bar 2, Beat 1.5).
+@inline
+pub fn Transport.current_beats(t: Transport) -> f64 {
+    t.sample_pos.to_f64() / t.samples_per_beat()
+}

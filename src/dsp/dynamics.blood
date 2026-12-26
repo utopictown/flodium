@@ -115,6 +115,72 @@ pub fn StereoCompressor.process_block(mut s: StereoCompressor, mut buf: [simd<f6
     s.gain_reduction_db = last_gr
 }
 
+/// Processes `buf` in-place using an external stereo sidechain detector buffer `sc_buf`.
+/// Same full-rate envelope + 4-sample ramped SIMD128 gain kernel, zero heap allocations.
+@inline
+pub fn StereoCompressor.process_block_sidechain(
+    mut s: StereoCompressor,
+    mut buf: [simd<f64, 2>],
+    sc_buf: [simd<f64, 2>],
+) requires sc_buf.len() == buf.len() {
+    let n = buf.len()
+    let thresh_db = s.thresh_db
+    let inv_slope = s.inv_slope
+    let half_knee = s.half_knee
+    let inv_two_knee = s.inv_two_knee
+    let knee_low_lin = s.knee_low_lin
+    let makeup_lin = s.makeup_lin
+    let att = s.attack_c
+    let rel = s.release_c
+    let env = s.env_lin
+    let cur_g = s.cur_gain
+    let last_gr = 0.0
+
+    let i: u64 = 0u64
+    while i < n {
+        let end = if i + 4u64 <= n { i + 4u64 } else { n }
+        let span = (end - i).to_f64()
+
+        let j = i
+        while j < end {
+            let ax = std.simd.f64x2.abs(sc_buf[j])
+            let det = std.simd.f64x2.reduce_max(ax) + DENORMAL_FLOOR
+            let c = if det > env { att } else { rel }
+            env = env + c * (det - env)
+            j += 1u64
+        }
+
+        let gr_db = 0.0
+        let target_g = makeup_lin
+        if env > knee_low_lin {
+            let env_db = fast_lin_to_db(env)
+            let over = env_db - thresh_db
+            gr_db = if over >= half_knee || inv_two_knee == 0.0 {
+                over * inv_slope
+            } else {
+                let kv = over + half_knee
+                inv_slope * kv * kv * inv_two_knee
+            }
+            target_g = fast_db_to_lin(-gr_db) * makeup_lin
+        }
+        last_gr = gr_db
+
+        let dg = (target_g - cur_g) / span
+        let k = i
+        while k < end {
+            cur_g += dg
+            buf[k] = std.simd.f64x2.mul(buf[k], std.simd.f64x2.splat(cur_g))
+            k += 1u64
+        }
+        cur_g = target_g
+        i = end
+    }
+
+    s.env_lin = env
+    s.cur_gain = cur_g
+    s.gain_reduction_db = last_gr
+}
+
 /// 64-sample lookahead stereo True-Peak brickwall limiter (~1.33 ms latency @ 48 kHz).
 pub const LIMITER_LOOKAHEAD: u64 = 64u64
 pub const LIMITER_MASK: u64 = 63u64

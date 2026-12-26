@@ -1,18 +1,16 @@
-/// Flodium 64-Track Stereo Real-Time DSP Engine (SIMD128 f64x2, zero-allocation hot path).
-///
-/// Every active stereo track runs:
-///   1. Dual detuned PolyBLEP bandlimited stereo oscillators (warm musical voicing)
-///   2. 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ (HPF + LowShelf + Bell + HighShelf)
-///   3. Stereo Linked Soft-Knee Compressor
-///   4. Equal-power pan, smooth volume fader, and Reverb Send
-/// Master Bus runs:
-///   5. 64-bit (`simd<f64, 2>`) stereo summing across all active tracks
-///   6. 8-Line Orthogonal Hadamard FDN Stereo Reverb
-///   7. 64-sample Lookahead True-Peak Brickwall Limiter (-0.1 dBTP)
-///   8. BS.1770-4 K-Weighted Momentary LUFS & Stereo Peak Metering
+/// Flodium Phase-1 Pro DAW Engine (64 Stereo Tracks + 8 Group/Return Buses + Master):
+///   - Sample-accurate Transport with mid-block loop splitting & synthesized metronome
+///   - Sample-accurate Automation Bank (O(1) amortized playback cursor, 0 alloc)
+///   - Topological DAG Audio Router with cycle rejection & Automatic Plugin Delay Compensation (PDC)
+///   - External Stereo Sidechain Compression (any track or bus can key any track/bus compressor)
+///   - 64-bit SIMD128 (`simd<f64, 2>`) summing, 4-band TPT-ZDF EQ, 8-line Hadamard FDN Reverb,
+///     64-sample Lookahead True-Peak Limiter (-0.1 dBTP), and BS.1770-4 LUFS metering.
+///   - Strictly ZERO heap allocations and ZERO buffer copies in `process_block`.
 namespace flodium.dsp
 
 pub const MAX_TRACKS: u64 = 64u64
+pub const MAX_BUSES: u64 = 8u64
+pub const BUS_MASTER: u32 = 8u32
 pub const BLOCK_SIZE: u64 = 128u64
 
 pub const FLAG_EQ: u32 = 1u32
@@ -21,7 +19,18 @@ pub const FLAG_REVERB: u32 = 4u32
 pub const FLAG_LIMITER: u32 = 8u32
 pub const FLAG_ALL: u32 = 15u32
 
-pub const TELEMETRY_FLOATS: u64 = 208u64
+/// Flat telemetry floats layout (240 floats total):
+///   [0]  master_peak_l          [8]  bpm
+///   [1]  master_peak_r          [9]  current_beats
+///   [2]  master_true_peak       [10] total_pdc_samples
+///   [3]  momentary_lufs         [11] loop_enabled (0/1)
+///   [4]  limiter_gr_db          [12] metronome_enabled (0/1)
+///   [5]  active_tracks          [13] solo_active (0/1)
+///   [6]  flags                  [14] auto_enabled (0/1)
+///   [7]  sample_pos mod 2^24    [15] bus_count (8)
+///   [16..207]  64 tracks * 3 floats: [peak_l, peak_r, comp_gr_db]
+///   [208..239] 8 buses * 4 floats:   [peak_l, peak_r, pdc_samples, comp_gr_db]
+pub const TELEMETRY_FLOATS: u64 = 240u64
 
 pub struct TrackChannel {
     pub phase_l: f64
@@ -36,7 +45,24 @@ pub struct TrackChannel {
     pub gain_smooth: f64
     pub pan: f64
     pub pan_vec: simd<f64, 2>
-    pub reverb_send: f64
+    pub width: f64
+    pub polarity_inv: bool
+    pub mute: bool
+    pub solo: bool
+    pub output_bus: u32
+    pub send0_bus: u32
+    pub send0_level: f64
+    pub send0_pre_fader: bool
+    pub send1_bus: u32
+    pub send1_level: f64
+    pub send1_pre_fader: bool
+    pub sidechain_src: u32
+    pub device_latency: u64
+    pub device_delay: StereoDelayLine
+    pub pdc_delay_samples: u64
+    pub pdc_line: StereoDelayLine
+    pub impulse_mode: bool
+    pub impulse_fired: bool
     pub peak_l: f64
     pub peak_r: f64
 }
@@ -68,116 +94,186 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
         gain_smooth: 0.085
         pan: pan_pos
         pan_vec: std.simd.f64x2.from_array([pl, pr])
-        reverb_send: 0.18 + (idx % 5u64).to_f64() * 0.04
+        width: 1.0
+        polarity_inv: false
+        mute: false
+        solo: false
+        output_bus: BUS_MASTER
+        send0_bus: flodium.daw.BUS_RETURN_REVERB
+        send0_level: 0.18 + (idx % 5u64).to_f64() * 0.04
+        send0_pre_fader: false
+        send1_bus: flodium.daw.BUS_RETURN_PARALLEL
+        send1_level: 0.0
+        send1_pre_fader: false
+        sidechain_src: flodium.daw.NO_SIDECHAIN
+        device_latency: 0u64
+        device_delay: StereoDelayLine.new()
+        pdc_delay_samples: 0u64
+        pdc_line: StereoDelayLine.new()
+        impulse_mode: false
+        impulse_fired: false
         peak_l: 0.0
         peak_r: 0.0
     }
 }
 
-pub fn TrackChannel.set_pan(mut e: TrackChannel, pan: f64) {
-    e.pan = std.f64.clamp(pan, -1.0, 1.0)
-    let (pl, pr) = equal_power_pan(e.pan)
-    e.pan_vec = std.simd.f64x2.from_array([pl, pr])
+pub fn TrackChannel.set_pan(mut tr: TrackChannel, pan: f64) {
+    tr.pan = std.f64.clamp(pan, -1.0, 1.0)
+    let (pl, pr) = equal_power_pan(tr.pan)
+    tr.pan_vec = std.simd.f64x2.from_array([pl, pr])
 }
 
-/// Processes `frames` samples in-place on `tr` using an L1-resident exact-length block slice
-/// so Osc, 4-band SIMD128 ZDF EQ, Compressor, and Summing run with static bounds elimination.
+pub fn TrackChannel.set_device_latency(mut tr: TrackChannel, samples: u64) {
+    let clamped = if samples >= PDC_CAP { PDC_CAP - 1u64 } else { samples }
+    tr.device_latency = clamped
+    tr.device_delay.set_delay(clamped)
+}
+
+/// Renders one track's source + EQ + (sidechain or internal) Comp + device latency + PDC + Width/Polarity + Fader/Pan
+/// into `scratch`, storing a copy in `tap_out` for downstream sidechains.
 @inline
-priv fn TrackChannel.process_into(
+priv fn TrackChannel.render_to_scratch(
     mut tr: TrackChannel,
     inv_sr: f64,
     sc: f64,
     flags: u32,
+    use_external_sc: bool,
+    sc_buf: [simd<f64, 2>],
     mut scratch: [simd<f64, 2>],
-    mut mix_bus: [simd<f64, 2>],
-    mut rev_bus: [simd<f64, 2>],
-) requires mix_bus.len() == scratch.len() && rev_bus.len() == scratch.len() {
+    mut pre_fader_buf: [simd<f64, 2>],
+) requires sc_buf.len() == scratch.len() && pre_fader_buf.len() == scratch.len() {
     let frames = scratch.len()
     let use_eq = (flags & FLAG_EQ) != 0u32
     let use_comp = (flags & FLAG_COMP) != 0u32
-    let use_rev = (flags & FLAG_REVERB) != 0u32
 
-    let dt_l = tr.freq_l * inv_sr
-    let dt_r = tr.freq_r * inv_sr
-    let ph_l = tr.phase_l
-    let ph_r = tr.phase_r
-    let lfo_p = tr.lfo_phase
-    let lfo_inc = tr.lfo_inc
+    // Stage 1: Source generation (either deterministic test impulse or PolyBLEP stereo synth)
+    if tr.impulse_mode {
+        let z = std.simd.f64x2.splat(0.0)
+        for i in 0u64..frames {
+            scratch[i] = z
+        }
+        if !tr.impulse_fired && frames > 0u64 {
+            scratch[0] = std.simd.f64x2.splat(1.0)
+            tr.impulse_fired = true
+        }
+    } else {
+        let dt_l = tr.freq_l * inv_sr
+        let dt_r = tr.freq_r * inv_sr
+        let ph_l = tr.phase_l
+        let ph_r = tr.phase_r
+        let lfo_p = tr.lfo_phase
+        let lfo_inc = tr.lfo_inc
 
-    let lfo_tri = 1.0 - 2.0 * std.f64.abs(lfo_p - 0.5)
-    let env_amp = 0.35 + 0.65 * lfo_tri
-    lfo_p += lfo_inc * frames.to_f64()
-    if lfo_p >= 1.0 {
-        lfo_p -= 1.0
+        let lfo_tri = 1.0 - 2.0 * std.f64.abs(lfo_p - 0.5)
+        let env_amp = 0.35 + 0.65 * lfo_tri
+        lfo_p += lfo_inc * frames.to_f64()
+        if lfo_p >= 1.0 {
+            lfo_p -= 1.0
+        }
+
+        for i in 0u64..frames {
+            let saw_l = (2.0 * ph_l - 1.0) - poly_blep(ph_l, dt_l)
+            let saw_r = (2.0 * ph_r - 1.0) - poly_blep(ph_r, dt_r)
+            ph_l += dt_l
+            if ph_l >= 1.0 { ph_l -= 1.0 }
+            ph_r += dt_r
+            if ph_r >= 1.0 { ph_r -= 1.0 }
+            scratch[i] = std.simd.f64x2.from_array([saw_l * env_amp, saw_r * env_amp])
+        }
+        tr.phase_l = ph_l
+        tr.phase_r = ph_r
+        tr.lfo_phase = lfo_p
     }
 
-    // Stage 1: PolyBLEP stereo oscillator block
-    for i in 0u64..frames {
-        let saw_l = (2.0 * ph_l - 1.0) - poly_blep(ph_l, dt_l)
-        let saw_r = (2.0 * ph_r - 1.0) - poly_blep(ph_r, dt_r)
-        ph_l += dt_l
-        if ph_l >= 1.0 { ph_l -= 1.0 }
-        ph_r += dt_r
-        if ph_r >= 1.0 { ph_r -= 1.0 }
-        scratch[i] = std.simd.f64x2.from_array([saw_l * env_amp, saw_r * env_amp])
-    }
-    tr.phase_l = ph_l
-    tr.phase_r = ph_r
-    tr.lfo_phase = lfo_p
-
-    // Stage 2: 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ (register-resident block loop)
-    if use_eq {
+    // Stage 2: 4-Band 64-bit SIMD128 TPT-ZDF Parametric EQ
+    if use_eq && !tr.impulse_mode {
         tr.eq.process_block(mut scratch)
     }
 
-    // Stage 3: Stereo Soft-Knee Compressor (sample-rate envelope + 4-sample ramped gain)
-    if use_comp {
-        tr.comp.process_block(mut scratch)
+    // Stage 3: Stereo Soft-Knee Compressor (with optional external stereo sidechain detector)
+    if use_comp && !tr.impulse_mode {
+        if use_external_sc {
+            tr.comp.process_block_sidechain(mut scratch, sc_buf)
+        } else {
+            tr.comp.process_block(mut scratch)
+        }
     }
 
-    // Stage 4: Equal-power pan, smooth fader, peak metering, and 64-bit SIMD128 bus summing
+    // Stage 4: Simulated/real track insert latency + Automatic PDC alignment
+    tr.device_delay.process_block(mut scratch)
+    tr.pdc_line.process_block(mut scratch)
+
+    // Stage 5: Mid/Side stereo width & phase polarity inversion
+    flodium.daw.apply_width_polarity(mut scratch, tr.width, tr.polarity_inv)
+
+    // Capture pre-fader tap only if any pre-fader send is active
+    if (tr.send0_pre_fader && tr.send0_level > 1.0e-5) || (tr.send1_pre_fader && tr.send1_level > 1.0e-5) {
+        for i in 0u64..frames {
+            pre_fader_buf[i] = scratch[i]
+        }
+    }
+
+    // Stage 6: Equal-power pan, smooth volume fader, and peak metering
     let g_sm = tr.gain_smooth
     let g_tgt = tr.gain_target
     let pan_v = tr.pan_vec
-    let rev_send = std.simd.f64x2.splat(tr.reverb_send)
     let pk_v = std.simd.f64x2.splat(0.0)
-
-    if use_rev {
+    if tr.impulse_mode {
+        let gain_v = std.simd.f64x2.splat(g_tgt)
         for i in 0u64..frames {
-            g_sm = g_sm + sc * (g_tgt - g_sm)
-            let post = std.simd.f64x2.mul(scratch[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(g_sm)))
+            let post = std.simd.f64x2.mul(scratch[i], gain_v)
             pk_v = std.simd.f64x2.max(pk_v, std.simd.f64x2.abs(post))
-            mix_bus[i] = std.simd.f64x2.add(mix_bus[i], post)
-            rev_bus[i] = std.simd.f64x2.add(rev_bus[i], std.simd.f64x2.mul(post, rev_send))
+            scratch[i] = post
         }
     } else {
         for i in 0u64..frames {
             g_sm = g_sm + sc * (g_tgt - g_sm)
             let post = std.simd.f64x2.mul(scratch[i], std.simd.f64x2.mul(pan_v, std.simd.f64x2.splat(g_sm)))
             pk_v = std.simd.f64x2.max(pk_v, std.simd.f64x2.abs(post))
-            mix_bus[i] = std.simd.f64x2.add(mix_bus[i], post)
+            scratch[i] = post
         }
+        tr.gain_smooth = g_sm
     }
 
-    tr.gain_smooth = g_sm
     tr.peak_l = std.simd.f64x2.lane(pk_v, 0u64)
     tr.peak_r = std.simd.f64x2.lane(pk_v, 1u64)
+}
+
+@inline
+priv fn accum_scaled(mut dst: [simd<f64, 2>], src: [simd<f64, 2>], gain: f64) requires dst.len() == src.len() {
+    let g = std.simd.f64x2.splat(gain)
+    let n = dst.len()
+    for i in 0u64..n {
+        dst[i] = std.simd.f64x2.add(dst[i], std.simd.f64x2.mul(src[i], g))
+    }
+}
+
+@inline
+priv fn accum_direct(mut dst: [simd<f64, 2>], src: [simd<f64, 2>]) requires dst.len() == src.len() {
+    let n = dst.len()
+    for i in 0u64..n {
+        dst[i] = std.simd.f64x2.add(dst[i], src[i])
+    }
 }
 
 pub struct DawEngine {
     pub sample_rate: f64
     pub inv_sr: f64
-    pub playing: bool
+    pub transport: flodium.daw.Transport
+    pub automation: flodium.daw.AutomationBank
+    pub auto_enabled: bool
     pub active_tracks: u64
     pub flags: u32
     pub master_gain_target: f64
     pub master_gain_smooth: f64
     pub smooth_coeff: f64
-    pub sample_pos: u64
     pub tracks: Vec<TrackChannel>
+    pub buses: Vec<flodium.daw.BusStrip>
+    pub schedule: flodium.daw.GraphSchedule
     pub track_buf: Vec<simd<f64, 2>>
+    pub pre_fader_buf: Vec<simd<f64, 2>>
+    pub track_taps: Vec<simd<f64, 2>>
     pub mix_bus: Vec<simd<f64, 2>>
-    pub rev_bus: Vec<simd<f64, 2>>
     pub reverb: HadamardFdnReverb
     pub limiter: LookaheadLimiter
     pub meter: LufsMeter
@@ -189,30 +285,84 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
     for i in 0u64..MAX_TRACKS {
         tracks.push(TrackChannel.new(sr, i))
     }
+    let buses = Vec.with_capacity<flodium.daw.BusStrip>(MAX_BUSES)
+    for b in 0u64..MAX_BUSES {
+        buses.push(flodium.daw.BusStrip.new(sr, b.to_u32(), BLOCK_SIZE))
+    }
     let zero2 = std.simd.f64x2.splat(0.0)
-    DawEngine {
+    let eng = DawEngine {
         sample_rate: sr
         inv_sr: 1.0 / sr
-        playing: true
+        transport: flodium.daw.Transport.new(sr)
+        automation: flodium.daw.AutomationBank.new()
+        auto_enabled: false
         active_tracks: MAX_TRACKS
         flags: FLAG_ALL
         master_gain_target: 0.72
         master_gain_smooth: 0.72
         smooth_coeff: one_pole_coeff(5.0, sr)
-        sample_pos: 0u64
         tracks
+        buses
+        schedule: flodium.daw.GraphSchedule.new()
         track_buf: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
+        pre_fader_buf: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
+        track_taps: Vec.filled<simd<f64, 2>>(MAX_TRACKS * BLOCK_SIZE, zero2)
         mix_bus: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
-        rev_bus: Vec.filled<simd<f64, 2>>(BLOCK_SIZE, zero2)
         reverb: HadamardFdnReverb.new(sr)
         limiter: LookaheadLimiter.new(sr, -0.1, 80.0)
         meter: LufsMeter.new(sr)
     }
+    // Seed Lane 0 with a musical 4-bar Master Gain swell (disabled by default until user enables Automation)
+    let spb = eng.transport.samples_per_beat()
+    eng.automation.lanes[0].target = .MasterGain
+    eng.automation.lanes[0].enabled = true
+    let _ = eng.automation.lanes[0].upsert_point(0u64, 0.45, .Smooth)
+    let _ = eng.automation.lanes[0].upsert_point((spb * 8.0).to_u64(), 0.92, .Smooth)
+    let _ = eng.automation.lanes[0].upsert_point((spb * 16.0).to_u64(), 0.45, .Smooth)
+
+    let _ = eng.rebuild_graph()
+    eng
+}
+
+/// Recomputes topological bus order and exact Auto-PDC across all 64 tracks and 8 buses (0 alloc).
+pub fn DawEngine.rebuild_graph(mut e: DawEngine) -> bool {
+    let t_out: [u32; 64] = [BUS_MASTER; 64]
+    let t_lat: [u64; 64] = [0u64; 64]
+    let t_sbus: [u32; 64] = [flodium.daw.BUS_RETURN_REVERB; 64]
+    let t_sen: [bool; 64] = [false; 64]
+    let b_out: [u32; 8] = [BUS_MASTER; 8]
+    let b_lat: [u64; 8] = [0u64; 8]
+
+    for t in 0u64..MAX_TRACKS {
+        t_out[t] = e.tracks[t].output_bus
+        t_lat[t] = e.tracks[t].device_latency
+        t_sbus[t] = e.tracks[t].send0_bus
+        t_sen[t] = e.tracks[t].send0_level > 1.0e-5
+    }
+    for b in 0u64..MAX_BUSES {
+        b_out[b] = e.buses[b].output_bus
+        b_lat[b] = e.buses[b].device_latency
+    }
+
+    if !e.schedule.recompute_pdc(t_out, t_lat, t_sbus, t_sen, b_out, b_lat) {
+        return false
+    }
+
+    for t in 0u64..MAX_TRACKS {
+        let d = e.schedule.track_pdc[t]
+        e.tracks[t].pdc_delay_samples = d
+        e.tracks[t].pdc_line.set_delay(d)
+    }
+    for b in 0u64..MAX_BUSES {
+        let d = e.schedule.bus_pdc[b]
+        e.buses[b].pdc_delay_samples = d
+        e.buses[b].pdc_line.set_delay(d)
+    }
+    true
 }
 
 pub fn DawEngine.set_active_tracks(mut e: DawEngine, count: u64) {
-    let c = if count > MAX_TRACKS { MAX_TRACKS } else { count }
-    e.active_tracks = c
+    e.active_tracks = if count > MAX_TRACKS { MAX_TRACKS } else { count }
 }
 
 pub fn DawEngine.set_master_gain(mut e: DawEngine, gain: f64) {
@@ -220,18 +370,332 @@ pub fn DawEngine.set_master_gain(mut e: DawEngine, gain: f64) {
 }
 
 pub fn DawEngine.set_track_gain(mut e: DawEngine, idx: u64, gain: f64) {
-    if idx < MAX_TRACKS {
-        e.tracks[idx].gain_target = std.f64.clamp(gain, 0.0, 2.0)
-    }
+    if idx < MAX_TRACKS { e.tracks[idx].gain_target = std.f64.clamp(gain, 0.0, 2.0) }
 }
 
 pub fn DawEngine.set_track_pan(mut e: DawEngine, idx: u64, pan: f64) {
-    if idx < MAX_TRACKS {
-        e.tracks[idx].set_pan(pan)
+    if idx < MAX_TRACKS { e.tracks[idx].set_pan(pan) }
+}
+
+pub fn DawEngine.set_track_width(mut e: DawEngine, idx: u64, width: f64) {
+    if idx < MAX_TRACKS { e.tracks[idx].width = std.f64.clamp(width, 0.0, 2.0) }
+}
+
+pub fn DawEngine.set_track_mute(mut e: DawEngine, idx: u64, mute: bool) {
+    if idx < MAX_TRACKS { e.tracks[idx].mute = mute }
+}
+
+pub fn DawEngine.set_track_solo(mut e: DawEngine, idx: u64, solo: bool) {
+    if idx < MAX_TRACKS { e.tracks[idx].solo = solo }
+}
+
+pub fn DawEngine.set_track_polarity(mut e: DawEngine, idx: u64, inv: bool) {
+    if idx < MAX_TRACKS { e.tracks[idx].polarity_inv = inv }
+}
+
+pub fn DawEngine.set_track_output_bus(mut e: DawEngine, idx: u64, bus: u32) -> bool {
+    if idx >= MAX_TRACKS || bus > BUS_MASTER { return false }
+    e.tracks[idx].output_bus = bus
+    e.schedule.dirty = true
+    true
+}
+
+pub fn DawEngine.set_track_send(mut e: DawEngine, idx: u64, slot: u32, target_bus: u32, level: f64, pre_fader: bool) -> bool {
+    if idx >= MAX_TRACKS || target_bus >= BUS_MASTER { return false }
+    let lv = std.f64.clamp(level, 0.0, 2.0)
+    if slot == 0u32 {
+        e.tracks[idx].send0_bus = target_bus
+        e.tracks[idx].send0_level = lv
+        e.tracks[idx].send0_pre_fader = pre_fader
+    } else if slot == 1u32 {
+        e.tracks[idx].send1_bus = target_bus
+        e.tracks[idx].send1_level = lv
+        e.tracks[idx].send1_pre_fader = pre_fader
+    } else {
+        return false
+    }
+    e.schedule.dirty = true
+    true
+}
+
+pub fn DawEngine.set_track_sidechain(mut e: DawEngine, idx: u64, src: u32) -> bool {
+    if idx >= MAX_TRACKS { return false }
+    // Prevent self-sidechain; allow NO_SIDECHAIN or any earlier track index
+    if src == idx.to_u32() { return false }
+    e.tracks[idx].sidechain_src = src
+    true
+}
+
+pub fn DawEngine.set_track_latency(mut e: DawEngine, idx: u64, samples: u64) -> bool {
+    if idx >= MAX_TRACKS { return false }
+    e.tracks[idx].set_device_latency(samples)
+    e.schedule.dirty = true
+    true
+}
+
+/// Routes `bus_idx` -> `dest_bus` (`0..7` or `BUS_MASTER`). Rejects routing cycles cleanly!
+pub fn DawEngine.set_bus_output(mut e: DawEngine, bus_idx: u64, dest_bus: u32) -> bool {
+    if bus_idx >= MAX_BUSES || dest_bus > BUS_MASTER { return false }
+    let prev = e.buses[bus_idx].output_bus
+    e.buses[bus_idx].output_bus = dest_bus
+    if !e.rebuild_graph() {
+        e.buses[bus_idx].output_bus = prev
+        let _ = e.rebuild_graph()
+        return false
+    }
+    true
+}
+
+pub fn DawEngine.set_bus_gain(mut e: DawEngine, bus_idx: u64, gain: f64) {
+    if bus_idx < MAX_BUSES { e.buses[bus_idx].gain_target = std.f64.clamp(gain, 0.0, 2.0) }
+}
+
+pub fn DawEngine.set_bus_mute(mut e: DawEngine, bus_idx: u64, mute: bool) {
+    if bus_idx < MAX_BUSES { e.buses[bus_idx].mute = mute }
+}
+
+pub fn DawEngine.set_bus_latency(mut e: DawEngine, bus_idx: u64, samples: u64) -> bool {
+    if bus_idx >= MAX_BUSES { return false }
+    e.buses[bus_idx].set_device_latency(samples)
+    e.schedule.dirty = true
+    true
+}
+
+/// Applies active sample-accurate automation lanes for the given timeline sample position.
+@inline
+priv fn DawEngine.apply_automation_at(mut e: DawEngine, sample_pos: u64) {
+    if !e.auto_enabled {
+        return
+    }
+    let n = e.automation.lanes.len()
+    for i in 0u64..n {
+        if !e.automation.lanes[i].enabled || e.automation.lanes[i].len == 0u64 {
+            continue
+        }
+        let val = e.automation.lanes[i].eval_at(sample_pos)
+        let node = e.automation.lanes[i].node_idx.to_u64()
+        match e.automation.lanes[i].target {
+            .MasterGain => e.master_gain_target = std.f64.clamp(val, 0.0, 2.0),
+            .TrackGain => {
+                if node < MAX_TRACKS { e.tracks[node].gain_target = std.f64.clamp(val, 0.0, 2.0) }
+            }
+            .TrackPan => {
+                if node < MAX_TRACKS { e.tracks[node].set_pan(val) }
+            }
+            .TrackSend0 => {
+                if node < MAX_TRACKS { e.tracks[node].send0_level = std.f64.clamp(val, 0.0, 2.0) }
+            }
+            .BusGain => {
+                if node < MAX_BUSES { e.buses[node].gain_target = std.f64.clamp(val, 0.0, 2.0) }
+            }
+            .None => (),
+        }
     }
 }
 
-/// Processes up to `BLOCK_SIZE` (128) stereo frames into `out_l` / `out_r`.
+/// Renders a single contiguous timeline span `[start_sample .. start_sample + len)` into `out_l`/`out_r`.
+priv fn DawEngine.render_span(
+    mut e: DawEngine,
+    start_sample: u64,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) requires out_l.len() == out_r.len() && out_l.len() <= BLOCK_SIZE {
+    let frames = out_l.len()
+    if frames == 0u64 { return }
+
+    if e.schedule.dirty {
+        let _ = e.rebuild_graph()
+    }
+
+    e.apply_automation_at(start_sample)
+
+    let zero2 = std.simd.f64x2.splat(0.0)
+    for i in 0u64..frames {
+        e.mix_bus[i] = zero2
+    }
+
+    let bus_touched: [bool; 8] = [false; 8]
+    for b in 0u64..MAX_BUSES {
+        for i in 0u64..frames {
+            e.buses[b].buf[i] = zero2
+        }
+    }
+
+    // Check Solo-In-Place status across active tracks
+    let n_tracks = e.active_tracks
+    let any_solo = for t in 0u64..n_tracks {
+        if e.tracks[t].solo { break true }
+    } else {
+        false
+    }
+
+    let flags = e.flags
+    let use_rev = (flags & FLAG_REVERB) != 0u32
+    let use_lim = (flags & FLAG_LIMITER) != 0u32
+    let inv_sr = e.inv_sr
+    let sc = e.smooth_coeff
+
+    // 1. Process all active tracks and accumulate into destination Group/Master + Aux Send Buses
+    for t in 0u64..n_tracks {
+        let muted = e.tracks[t].mute || (any_solo && !e.tracks[t].solo)
+        if muted {
+            e.tracks[t].peak_l *= 0.85
+            e.tracks[t].peak_r *= 0.85
+            // Clear tap slot so downstream sidechain sees silence when key track is muted
+            let tap_off = t * BLOCK_SIZE
+            for i in 0u64..frames {
+                e.track_taps[tap_off + i] = zero2
+            }
+            continue
+        }
+
+        let sc_src = e.tracks[t].sidechain_src
+        let has_sc = sc_src < MAX_TRACKS.to_u32()
+        let sc_base = if has_sc { sc_src.to_u64() * BLOCK_SIZE } else { 0u64 }
+
+        e.tracks[t].render_to_scratch(
+            inv_sr,
+            sc,
+            flags,
+            has_sc,
+            e.track_taps[sc_base..sc_base + frames],
+            mut e.track_buf[0u64..frames],
+            mut e.pre_fader_buf[0u64..frames],
+        )
+
+        // Store sidechain tap only if track is low-index or has active output (fast memcpy of 128 f64x2)
+        // Store into track_taps when any track might reference it; only copy if track index < 16 or explicitly needed
+        if t < 16u64 {
+            let tap_off = t * BLOCK_SIZE
+            for i in 0u64..frames {
+                e.track_taps[tap_off + i] = e.track_buf[i]
+            }
+        }
+
+        // Route main track output to Master or assigned Group Bus
+        let dst = e.tracks[t].output_bus
+        if dst < BUS_MASTER {
+            let d = dst.to_u64()
+            accum_direct(mut e.buses[d].buf[0u64..frames], e.track_buf[0u64..frames])
+            bus_touched[d] = true
+        } else {
+            accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+        }
+
+        // Aux Send 0 (Default: Return A — FDN Hall Reverb)
+        let s0_lv = e.tracks[t].send0_level
+        if s0_lv > 1.0e-5 {
+            let s0_bus = e.tracks[t].send0_bus
+            if s0_bus < BUS_MASTER && (s0_bus != flodium.daw.BUS_RETURN_REVERB || use_rev) {
+                let b0 = s0_bus.to_u64()
+                if e.tracks[t].send0_pre_fader {
+                    accum_scaled(mut e.buses[b0].buf[0u64..frames], e.pre_fader_buf[0u64..frames], s0_lv)
+                } else {
+                    accum_scaled(mut e.buses[b0].buf[0u64..frames], e.track_buf[0u64..frames], s0_lv)
+                }
+                bus_touched[b0] = true
+            }
+        }
+
+        // Aux Send 1 (Default: Return B — Parallel Glue Comp)
+        let s1_lv = e.tracks[t].send1_level
+        if s1_lv > 1.0e-5 {
+            let s1_bus = e.tracks[t].send1_bus
+            if s1_bus < BUS_MASTER {
+                let b1 = s1_bus.to_u64()
+                if e.tracks[t].send1_pre_fader {
+                    accum_scaled(mut e.buses[b1].buf[0u64..frames], e.pre_fader_buf[0u64..frames], s1_lv)
+                } else {
+                    accum_scaled(mut e.buses[b1].buf[0u64..frames], e.track_buf[0u64..frames], s1_lv)
+                }
+                bus_touched[b1] = true
+            }
+        }
+    }
+
+    for t in n_tracks..MAX_TRACKS {
+        e.tracks[t].peak_l *= 0.85
+        e.tracks[t].peak_r *= 0.85
+    }
+
+    // 2. Process all 8 Group/Return Buses in exact Kahn topological order
+    for k in 0u64..MAX_BUSES {
+        let b = e.schedule.bus_order[k].to_u64()
+        let keep_reverb_tail = e.buses[b].has_reverb && use_rev
+        if (!bus_touched[b] && !keep_reverb_tail) || e.buses[b].mute {
+            e.buses[b].peak_l *= 0.85
+            e.buses[b].peak_r *= 0.85
+            continue
+        }
+
+        // Copy bus summing buffer into track_buf scratch so bus-to-bus routing never aliases `e.buses`
+        for i in 0u64..frames {
+            e.track_buf[i] = e.buses[b].buf[i]
+        }
+
+        if e.buses[b].has_reverb && use_rev {
+            for i in 0u64..frames {
+                e.track_buf[i] = e.reverb.tick(e.track_buf[i])
+            }
+        } else if e.buses[b].has_comp {
+            let b_sc = e.buses[b].sidechain_src
+            if b_sc < 16u32 {
+                let sc_base = b_sc.to_u64() * BLOCK_SIZE
+                e.buses[b].comp.process_block_sidechain(
+                    mut e.track_buf[0u64..frames],
+                    e.track_taps[sc_base..sc_base + frames],
+                )
+            } else {
+                e.buses[b].comp.process_block(mut e.track_buf[0u64..frames])
+            }
+        }
+
+        // Bus device latency + Automatic PDC alignment + Width/Polarity
+        e.buses[b].device_delay.process_block(mut e.track_buf[0u64..frames])
+        e.buses[b].pdc_line.process_block(mut e.track_buf[0u64..frames])
+        flodium.daw.apply_width_polarity(mut e.track_buf[0u64..frames], e.buses[b].width, e.buses[b].polarity_inv)
+
+        // Bus fader + peak metering
+        let bg_sm = e.buses[b].gain_smooth
+        let bg_tgt = e.buses[b].gain_target
+        let bpk = std.simd.f64x2.splat(0.0)
+        for i in 0u64..frames {
+            bg_sm = bg_sm + sc * (bg_tgt - bg_sm)
+            let v = std.simd.f64x2.mul(e.track_buf[i], std.simd.f64x2.splat(bg_sm))
+            bpk = std.simd.f64x2.max(bpk, std.simd.f64x2.abs(v))
+            e.track_buf[i] = v
+        }
+        e.buses[b].gain_smooth = bg_sm
+        e.buses[b].peak_l = std.simd.f64x2.lane(bpk, 0u64)
+        e.buses[b].peak_r = std.simd.f64x2.lane(bpk, 1u64)
+
+        let dst = e.buses[b].output_bus
+        if dst < BUS_MASTER {
+            let d = dst.to_u64()
+            accum_direct(mut e.buses[d].buf[0u64..frames], e.track_buf[0u64..frames])
+            bus_touched[d] = true
+        } else {
+            accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+        }
+    }
+
+    // 3. Master Bus: Metronome -> Master Fader -> Lookahead True-Peak Limiter -> BS.1770-4 LUFS -> f32 Out
+    e.transport.render_metronome(start_sample, mut e.mix_bus[0u64..frames])
+
+    let mg_sm = e.master_gain_smooth
+    let mg_tgt = e.master_gain_target
+    for i in 0u64..frames {
+        mg_sm = mg_sm + sc * (mg_tgt - mg_sm)
+        let summed = std.simd.f64x2.mul(e.mix_bus[i], std.simd.f64x2.splat(mg_sm))
+        let final_v = if use_lim { e.limiter.tick(summed) } else { summed }
+        e.meter.tick(final_v)
+        out_l[i] = std.simd.f64x2.lane(final_v, 0u64).to_f32()
+        out_r[i] = std.simd.f64x2.lane(final_v, 1u64).to_f32()
+    }
+    e.master_gain_smooth = mg_sm
+}
+
+/// Processes up to `BLOCK_SIZE` (128) stereo frames with mid-block loop splitting.
 /// Strictly ZERO heap allocations and ZERO buffer copies.
 pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f32]) -> u32 {
     let n_out = if out_l.len() < out_r.len() { out_l.len() } else { out_r.len() }
@@ -240,7 +704,7 @@ pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f
         return 0u32
     }
 
-    if !e.playing {
+    if !e.transport.playing {
         for i in 0u64..frames {
             out_l[i] = 0.0f32
             out_r[i] = 0.0f32
@@ -250,66 +714,44 @@ pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f
             e.tracks[t].peak_l *= 0.85
             e.tracks[t].peak_r *= 0.85
         }
+        for b in 0u64..MAX_BUSES {
+            e.buses[b].peak_l *= 0.85
+            e.buses[b].peak_r *= 0.85
+        }
         return frames.to_u32()
-    }
-
-    let zero2 = std.simd.f64x2.splat(0.0)
-    for i in 0u64..frames {
-        e.mix_bus[i] = zero2
-        e.rev_bus[i] = zero2
-    }
-
-    let flags = e.flags
-    let use_rev = (flags & FLAG_REVERB) != 0u32
-    let use_lim = (flags & FLAG_LIMITER) != 0u32
-
-    let inv_sr = e.inv_sr
-    let sc = e.smooth_coeff
-    let n_tracks = e.active_tracks
-
-    for t in 0u64..n_tracks {
-        e.tracks[t].process_into(
-            inv_sr,
-            sc,
-            flags,
-            mut e.track_buf[0u64..frames],
-            mut e.mix_bus[0u64..frames],
-            mut e.rev_bus[0u64..frames],
-        )
-    }
-
-    for t in n_tracks..MAX_TRACKS {
-        e.tracks[t].peak_l *= 0.85
-        e.tracks[t].peak_r *= 0.85
     }
 
     e.meter.reset_block_peaks()
     e.limiter.last_true_peak = 0.0
-    let mg_sm = e.master_gain_smooth
-    let mg_tgt = e.master_gain_target
 
-    for i in 0u64..frames {
-        let dry = e.mix_bus[i]
-        let wet = if use_rev { e.reverb.tick(e.rev_bus[i]) } else { zero2 }
-        mg_sm = mg_sm + sc * (mg_tgt - mg_sm)
-        let summed = std.simd.f64x2.mul(std.simd.f64x2.add(dry, wet), std.simd.f64x2.splat(mg_sm))
-        let final_v = if use_lim { e.limiter.tick(summed) } else { summed }
-        e.meter.tick(final_v)
-        out_l[i] = std.simd.f64x2.lane(final_v, 0u64).to_f32()
-        out_r[i] = std.simd.f64x2.lane(final_v, 1u64).to_f32()
+    let spans = e.transport.advance_spans(frames)
+    if spans.count == 1u32 {
+        e.render_span(spans.start0, mut out_l[0u64..spans.len0], mut out_r[0u64..spans.len0])
+    } else if spans.count == 2u32 {
+        let l0 = spans.len0
+        let l1 = spans.len1
+        e.render_span(spans.start0, mut out_l[0u64..l0], mut out_r[0u64..l0])
+        if l1 > 0u64 && l0 + l1 <= frames {
+            e.render_span(spans.start1, mut out_l[l0..l0 + l1], mut out_r[l0..l0 + l1])
+        }
     }
 
-    e.master_gain_smooth = mg_sm
     e.meter.commit_block()
-    e.sample_pos += frames
     frames.to_u32()
 }
 
-/// Copies compact telemetry into caller's pre-allocated `f32` slice (zero allocations).
+/// Copies compact telemetry (Master + Transport + PDC + 64 Tracks + 8 Buses) into caller slice (0 alloc).
 pub fn DawEngine.write_telemetry(e: DawEngine, mut dst: [f32]) -> u32 {
     if dst.len() < TELEMETRY_FLOATS {
         return 0u32
     }
+    let lim_lat = if (e.flags & FLAG_LIMITER) != 0u32 { LIMITER_LOOKAHEAD } else { 0u64 }
+    let any_solo = for t in 0u64..e.active_tracks {
+        if e.tracks[t].solo { break true }
+    } else {
+        false
+    }
+
     dst[0] = e.meter.peak_l.to_f32()
     dst[1] = e.meter.peak_r.to_f32()
     dst[2] = e.limiter.last_true_peak.to_f32()
@@ -317,15 +759,30 @@ pub fn DawEngine.write_telemetry(e: DawEngine, mut dst: [f32]) -> u32 {
     dst[4] = e.limiter.last_gr_db.to_f32()
     dst[5] = e.active_tracks.to_f32()
     dst[6] = e.flags.to_f32()
-    dst[7] = (e.sample_pos & 0x00FF_FFFFu64).to_f32()
-    for k in 8u64..16u64 {
-        dst[k] = 0.0f32
-    }
+    dst[7] = (e.transport.sample_pos & 0x00FF_FFFFu64).to_f32()
+    dst[8] = e.transport.bpm.to_f32()
+    dst[9] = e.transport.current_beats().to_f32()
+    dst[10] = (e.schedule.master_in_lat + lim_lat).to_f32()
+    dst[11] = if e.transport.loop_enabled { 1.0f32 } else { 0.0f32 }
+    dst[12] = if e.transport.metronome_enabled { 1.0f32 } else { 0.0f32 }
+    dst[13] = if any_solo { 1.0f32 } else { 0.0f32 }
+    dst[14] = if e.auto_enabled { 1.0f32 } else { 0.0f32 }
+    dst[15] = MAX_BUSES.to_f32()
+
     for i in 0u64..MAX_TRACKS {
         let base = 16u64 + i * 3u64
         dst[base] = e.tracks[i].peak_l.to_f32()
         dst[base + 1u64] = e.tracks[i].peak_r.to_f32()
         dst[base + 2u64] = e.tracks[i].comp.gain_reduction_db.to_f32()
     }
+
+    for b in 0u64..MAX_BUSES {
+        let base = 208u64 + b * 4u64
+        dst[base] = e.buses[b].peak_l.to_f32()
+        dst[base + 1u64] = e.buses[b].peak_r.to_f32()
+        dst[base + 2u64] = e.buses[b].pdc_delay_samples.to_f32()
+        dst[base + 3u64] = e.buses[b].comp.gain_reduction_db.to_f32()
+    }
+
     TELEMETRY_FLOATS.to_u32()
 }

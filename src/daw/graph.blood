@@ -1,0 +1,271 @@
+/// Flodium Phase-1 Pro Audio Graph:
+/// - Acyclic DAG router across 64 Tracks + 8 Group/Return Buses + 1 Master Bus
+/// - Kahn's topological sort with hard cycle rejection (0 heap allocations)
+/// - Automatic Plugin Delay Compensation (PDC) solver guaranteeing phase-coherent summing
+/// - 4 Pre/Post-fader Aux Sends per track, external stereo sidechain routing, Solo-In-Place
+namespace flodium.daw
+
+pub const MAX_TRACKS: u64 = 64u64
+pub const MAX_BUSES: u64 = 8u64
+pub const BUS_MASTER: u32 = 8u32
+pub const MAX_SENDS: u64 = 4u64
+pub const NO_SIDECHAIN: u32 = 0xFFFF_FFFFu32
+
+/// Pre-assigned return bus indices in the default studio template.
+pub const BUS_RETURN_REVERB: u32 = 4u32
+pub const BUS_RETURN_PARALLEL: u32 = 5u32
+
+@derive(Copy, Eq)
+pub struct SendRoute {
+    pub target_bus: u32
+    pub level: f64
+    pub pre_fader: bool
+    pub enabled: bool
+}
+
+pub fn SendRoute.off() -> SendRoute {
+    SendRoute {
+        target_bus: BUS_RETURN_REVERB
+        level: 0.0
+        pre_fader: false
+        enabled: false
+    }
+}
+
+/// Group or Return stereo bus strip with 64-bit summing buffer, EQ, Compressor,
+/// optional FDN Reverb host, Mid/Side width, polarity, and Auto-PDC delay line.
+pub struct BusStrip {
+    pub id: u32
+    pub output_bus: u32
+    pub mute: bool
+    pub solo: bool
+    pub solo_safe: bool
+    pub polarity_inv: bool
+    pub gain_target: f64
+    pub gain_smooth: f64
+    pub pan: f64
+    pub pan_vec: simd<f64, 2>
+    pub width: f64
+    pub has_reverb: bool
+    pub has_comp: bool
+    pub eq: flodium.dsp.StereoEq4
+    pub comp: flodium.dsp.StereoCompressor
+    pub sidechain_src: u32
+    pub device_latency: u64
+    pub device_delay: flodium.dsp.StereoDelayLine
+    pub pdc_delay_samples: u64
+    pub pdc_line: flodium.dsp.StereoDelayLine
+    pub peak_l: f64
+    pub peak_r: f64
+    pub buf: Vec<simd<f64, 2>>
+}
+
+pub fn BusStrip.new(sr: f64, id: u32, block_size: u64) -> BusStrip {
+    let is_reverb = id == BUS_RETURN_REVERB
+    let is_parallel = id == BUS_RETURN_PARALLEL
+    let comp_thresh = if is_parallel { -28.0 } else { -14.0 }
+    let comp_ratio = if is_parallel { 8.0 } else { 2.5 }
+    let comp_makeup = if is_parallel { 4.0 } else { 0.0 }
+    let gain = if is_reverb { 1.0 } else if is_parallel { 0.35 } else { 1.0 }
+
+    BusStrip {
+        id
+        output_bus: BUS_MASTER
+        mute: false
+        solo: false
+        solo_safe: is_reverb || is_parallel
+        polarity_inv: false
+        gain_target: gain
+        gain_smooth: gain
+        pan: 0.0
+        pan_vec: std.simd.f64x2.splat(0.707_106_781_186_547_6)
+        width: 1.0
+        has_reverb: is_reverb
+        has_comp: is_parallel
+        eq: flodium.dsp.StereoEq4.default_channel(sr, id.to_u64())
+        comp: flodium.dsp.StereoCompressor.new(sr, comp_thresh, comp_ratio, 4.0, 3.0, 90.0, comp_makeup)
+        sidechain_src: NO_SIDECHAIN
+        device_latency: 0u64
+        device_delay: flodium.dsp.StereoDelayLine.new()
+        pdc_delay_samples: 0u64
+        pdc_line: flodium.dsp.StereoDelayLine.new()
+        peak_l: 0.0
+        peak_r: 0.0
+        buf: Vec.filled<simd<f64, 2>>(block_size, std.simd.f64x2.splat(0.0))
+    }
+}
+
+pub fn BusStrip.set_pan(mut b: BusStrip, pan: f64) {
+    b.pan = std.f64.clamp(pan, -1.0, 1.0)
+    let (pl, pr) = flodium.dsp.equal_power_pan(b.pan)
+    b.pan_vec = std.simd.f64x2.from_array([pl, pr])
+}
+
+pub fn BusStrip.set_device_latency(mut b: BusStrip, samples: u64) {
+    let clamped = if samples >= flodium.dsp.PDC_CAP { flodium.dsp.PDC_CAP - 1u64 } else { samples }
+    b.device_latency = clamped
+    b.device_delay.set_delay(clamped)
+}
+
+/// Applies Mid/Side stereo width and polarity inversion in-place (fast no-op when width == 1 && !inv).
+@inline
+pub fn apply_width_polarity(mut buf: [simd<f64, 2>], width: f64, polarity_inv: bool) {
+    if !polarity_inv && std.f64.abs(width - 1.0) < 1.0e-6 {
+        return
+    }
+    let pol = if polarity_inv { -1.0 } else { 1.0 }
+    let half_w = 0.5 * width * pol
+    let half_m = 0.5 * pol
+    let n = buf.len()
+    for i in 0u64..n {
+        let v = buf[i]
+        let l = std.simd.f64x2.lane(v, 0u64)
+        let r = std.simd.f64x2.lane(v, 1u64)
+        let mid = (l + r) * half_m
+        let side = (l - r) * half_w
+        buf[i] = std.simd.f64x2.from_array([mid + side, mid - side])
+    }
+}
+
+/// Resolved execution plan and PDC latency table (all fixed arrays, zero heap allocations).
+pub struct GraphSchedule {
+    pub bus_order: [u32; 8]
+    pub bus_in_lat: [u64; 8]
+    pub bus_out_lat: [u64; 8]
+    pub track_pdc: [u64; 64]
+    pub bus_pdc: [u64; 8]
+    pub master_in_lat: u64
+    pub dirty: bool
+}
+
+pub fn GraphSchedule.new() -> GraphSchedule {
+    GraphSchedule {
+        bus_order: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+        bus_in_lat: [0u64; 8]
+        bus_out_lat: [0u64; 8]
+        track_pdc: [0u64; 64]
+        bus_pdc: [0u64; 8]
+        master_in_lat: 0u64
+        dirty: true
+    }
+}
+
+/// Validates bus DAG acyclicity via Kahn's algorithm and populates `bus_order`.
+/// Returns `false` if a routing cycle exists (caller rejects the routing mutation).
+pub fn topo_sort_buses(bus_outputs: [u32; 8], mut out_order: [u32; 8]) -> bool {
+    let in_deg: [u32; 8] = [0u32; 8]
+    for b in 0u64..MAX_BUSES {
+        let dst = bus_outputs[b]
+        if dst < BUS_MASTER {
+            if dst.to_u64() == b {
+                return false
+            }
+            in_deg[dst.to_u64()] += 1u32
+        }
+    }
+
+    let queue: [u32; 8] = [0u32; 8]
+    let q_head: u64 = 0u64
+    let q_tail: u64 = 0u64
+    for b in 0u64..MAX_BUSES {
+        if in_deg[b] == 0u32 {
+            queue[q_tail] = b.to_u32()
+            q_tail += 1u64
+        }
+    }
+
+    let visited: u64 = 0u64
+    while q_head < q_tail {
+        let u = queue[q_head]
+        q_head += 1u64
+        out_order[visited] = u
+        visited += 1u64
+
+        let dst = bus_outputs[u.to_u64()]
+        if dst < BUS_MASTER {
+            let d = dst.to_u64()
+            in_deg[d] -= 1u32
+            if in_deg[d] == 0u32 {
+                queue[q_tail] = dst
+                q_tail += 1u64
+            }
+        }
+    }
+
+    visited == MAX_BUSES
+}
+
+/// Computes exact Automatic Plugin Delay Compensation across all 64 tracks and 8 buses.
+/// Guarantees every signal path summing at any bus or Master arrives at the exact same sample.
+pub fn GraphSchedule.recompute_pdc(
+    mut sched: GraphSchedule,
+    track_outputs: [u32; 64],
+    track_latencies: [u64; 64],
+    track_send_bus: [u32; 64],
+    track_send_enabled: [bool; 64],
+    bus_outputs: [u32; 8],
+    bus_latencies: [u64; 8],
+) -> bool {
+    let order: [u32; 8] = [0u32; 8]
+    if !topo_sort_buses(bus_outputs, mut order) {
+        return false
+    }
+    sched.bus_order = order
+
+    // Forward pass: find maximum arrival latency at each bus and Master
+    let bus_in: [u64; 8] = [0u64; 8]
+    let bus_out: [u64; 8] = [0u64; 8]
+    let master_in: u64 = 0u64
+
+    for t in 0u64..MAX_TRACKS {
+        let t_lat = track_latencies[t]
+        let dst = track_outputs[t]
+        if dst < BUS_MASTER {
+            let d = dst.to_u64()
+            if t_lat > bus_in[d] { bus_in[d] = t_lat }
+        } else {
+            if t_lat > master_in { master_in = t_lat }
+        }
+        if track_send_enabled[t] {
+            let sb = track_send_bus[t]
+            if sb < BUS_MASTER {
+                let s = sb.to_u64()
+                if t_lat > bus_in[s] { bus_in[s] = t_lat }
+            }
+        }
+    }
+
+    for k in 0u64..MAX_BUSES {
+        let b = order[k].to_u64()
+        let bo = bus_in[b] + bus_latencies[b]
+        bus_out[b] = bo
+        let dst = bus_outputs[b]
+        if dst < BUS_MASTER {
+            let d = dst.to_u64()
+            if bo > bus_in[d] { bus_in[d] = bo }
+        } else {
+            if bo > master_in { master_in = bo }
+        }
+    }
+
+    // Backward alignment pass: assign exact compensation delay to every track & bus
+    for t in 0u64..MAX_TRACKS {
+        let dst = track_outputs[t]
+        let target_lat = if dst < BUS_MASTER { bus_in[dst.to_u64()] } else { master_in }
+        let t_lat = track_latencies[t]
+        sched.track_pdc[t] = if target_lat > t_lat { target_lat - t_lat } else { 0u64 }
+    }
+
+    for b in 0u64..MAX_BUSES {
+        let dst = bus_outputs[b]
+        let target_lat = if dst < BUS_MASTER { bus_in[dst.to_u64()] } else { master_in }
+        let bo = bus_out[b]
+        sched.bus_pdc[b] = if target_lat > bo { target_lat - bo } else { 0u64 }
+    }
+
+    sched.bus_in_lat = bus_in
+    sched.bus_out_lat = bus_out
+    sched.master_in_lat = master_in
+    sched.dirty = false
+    true
+}
