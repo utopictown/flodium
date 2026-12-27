@@ -124,7 +124,13 @@ export class PianoRollController {
     const sel = this.root.querySelector('[data-pr-clip]');
     if (!sel) return;
     const list = this.hooks.getMidiClips();
-    if (!list.some((c) => c.uid === this.selectedClipUid) && list.length > 0) {
+    if (list.length === 0) {
+      this.selectedClipUid = null;
+      this.selectedNoteIdxs.clear();
+      sel.innerHTML = '<option value="">(no MIDI clips)</option>';
+      return;
+    }
+    if (!list.some((c) => c.uid === this.selectedClipUid)) {
       this.selectedClipUid = list[0].uid;
       this.selectedNoteIdxs.clear();
     }
@@ -432,7 +438,36 @@ export class PianoRollController {
     const clip = this.getActiveClip();
     const pr = this.prCanvas;
     const ctx = this.prCtx;
-    if (!pr || !ctx || !clip) return;
+    if (!pr || !ctx) return;
+
+    if (!clip) {
+      const w = pr.width;
+      const h = pr.height;
+      ctx.fillStyle = '#0B0F10';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#111718';
+      ctx.fillRect(0, 0, GUTTER_W, h);
+      ctx.fillStyle = '#223033';
+      ctx.fillRect(GUTTER_W - 1, 0, 1, h);
+      ctx.fillStyle = '#7F9A95';
+      ctx.font = '12px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('No MIDI clip — click + on a MIDI track or double-click a MIDI lane', GUTTER_W + (w - GUTTER_W) * 0.5, h * 0.5);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const ec = this.exprCanvas;
+      const ectx = this.exprCtx;
+      if (ec && ectx) {
+        ectx.fillStyle = '#0B0F10';
+        ectx.fillRect(0, 0, ec.width, ec.height);
+        ectx.fillStyle = '#111718';
+        ectx.fillRect(0, 0, GUTTER_W, ec.height);
+        ectx.fillStyle = '#223033';
+        ectx.fillRect(GUTTER_W - 1, 0, 1, ec.height);
+      }
+      return;
+    }
 
     const w = pr.width;
     const h = pr.height;

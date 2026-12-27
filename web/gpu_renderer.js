@@ -279,6 +279,8 @@ export class FlodiumGpuRenderer {
     this.targetPrimitives = 120000;
     this.totalPrimitivesDrawn = 0;
     this.dirty = true;
+    this.benchmarkMode = false;
+    this.visibleTrackCount = 4;
     this.overlayClips = [];
     this.selectedClipId = null;
     this.selectedClipIds = new Set();
@@ -304,6 +306,22 @@ export class FlodiumGpuRenderer {
     this.glStaticBuf = null;
     this.glDynamicBuf = null;
     this.glLoc = null;
+  }
+
+  setTrackCount(count) {
+    this.visibleTrackCount = Math.max(1, Math.min(MAX_TRACKS, count | 0));
+    if (!this.benchmarkMode && (this.device || this.gl)) {
+      this.rebuildStaticScene(this.targetPrimitives);
+    }
+    this.dirty = true;
+  }
+
+  setBenchmarkMode(enabled, targetPrims = this.targetPrimitives) {
+    this.benchmarkMode = !!enabled;
+    if (this.device || this.gl) {
+      this.rebuildStaticScene(targetPrims);
+    }
+    this.dirty = true;
   }
 
   setOverlayClips(clips, selectedClipIds, punchState) {
@@ -551,67 +569,81 @@ export class FlodiumGpuRenderer {
     const d = this.staticData;
     let n = 0;
 
-    // 1. 64 Track lane backgrounds & crisp 1px flat dividers
-    for (let t = 0; t < MAX_TRACKS; t++) {
-      const y = t * TRACK_H;
-      n = writeInst(d, n, 0, y, WORLD_WIDTH, TRACK_H, (t & 1) ? C_LANE_B : C_LANE_A, 0.999, 0);
-      n = writeInst(d, n, 0, y + TRACK_H - 1, WORLD_WIDTH, 1, C_BORDER, 0.75, 0);
-    }
-
-    // 2. Bar and beat vertical gridlines (128 bars * 4 beats = 512 lines)
-    const barPx = WORLD_WIDTH / 64;
-    for (let b = 0; b <= 256; b++) {
-      const gx = b * (barPx * 0.25);
-      const isBar = (b & 3) === 0;
-      n = writeInst(d, n, gx, 0, isBar ? 1.2 : 0.8, WORLD_HEIGHT, isBar ? C_GRID_BAR : C_GRID_BEAT, isBar ? 0.75 : 0.45, 0);
-    }
-
-    // 3. Multi-clip headers across 64 tracks (4 clips per track = 512 rects)
-    for (let t = 0; t < MAX_TRACKS; t++) {
-      const y = t * TRACK_H + 1;
-      for (let c = 0; c < 4; c++) {
-        const cx = c * (WORLD_WIDTH * 0.25) + ((t * 37) % 140) + 12;
-        const cw = WORLD_WIDTH * 0.22 - ((t * 19) % 80);
-        n = writeInst(d, n, cx, y, cw, TRACK_H - 2, C_CLIP_BG, 0.82, 2);
-        n = writeInst(d, n, cx, y, cw, 2.5, (t % 3 === 0) ? C_MINT : C_CLIP_HDR, 0.92, 1);
+    if (!this.benchmarkMode) {
+      // Clean DAW mode: render ONLY real track lanes and crisp bar/beat gridlines (zero fake waveforms)
+      const rows = Math.max(1, Math.min(MAX_TRACKS, this.visibleTrackCount));
+      const totalH = rows * TRACK_H;
+      for (let t = 0; t < rows; t++) {
+        const y = t * TRACK_H;
+        n = writeInst(d, n, 0, y, WORLD_WIDTH, TRACK_H, (t & 1) ? C_LANE_B : C_LANE_A, 0.999, 0);
+        n = writeInst(d, n, 0, y + TRACK_H - 1, WORLD_WIDTH, 1, C_BORDER, 0.75, 0);
       }
-    }
 
-    // 4. Fill remaining budget up to targetPrimitives with dense stereo waveform peak bars & MIDI notes
-    const remaining = Math.max(0, this.targetPrimitives - n);
-    const perTrack = Math.floor(remaining / MAX_TRACKS);
-    const stepX = (WORLD_WIDTH - 24) / Math.max(1, perTrack);
+      const barPx = WORLD_WIDTH / 64;
+      for (let b = 0; b <= 256; b++) {
+        const gx = b * (barPx * 0.25);
+        const isBar = (b & 3) === 0;
+        n = writeInst(d, n, gx, 0, isBar ? 1.2 : 0.8, totalH, isBar ? C_GRID_BAR : C_GRID_BEAT, isBar ? 0.75 : 0.45, 0);
+      }
+    } else {
+      // Benchmark mode: 64 track lanes + 100k-240k VRAM stress-test primitives
+      for (let t = 0; t < MAX_TRACKS; t++) {
+        const y = t * TRACK_H;
+        n = writeInst(d, n, 0, y, WORLD_WIDTH, TRACK_H, (t & 1) ? C_LANE_B : C_LANE_A, 0.999, 0);
+        n = writeInst(d, n, 0, y + TRACK_H - 1, WORLD_WIDTH, 1, C_BORDER, 0.75, 0);
+      }
 
-    let seed = 0x1337BEEF;
-    const nextRand = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
+      const barPx = WORLD_WIDTH / 64;
+      for (let b = 0; b <= 256; b++) {
+        const gx = b * (barPx * 0.25);
+        const isBar = (b & 3) === 0;
+        n = writeInst(d, n, gx, 0, isBar ? 1.2 : 0.8, WORLD_HEIGHT, isBar ? C_GRID_BAR : C_GRID_BEAT, isBar ? 0.75 : 0.45, 0);
+      }
 
-    for (let t = 0; t < MAX_TRACKS; t++) {
-      const isMidi = (t % 4) === 1;
-      const midY = t * TRACK_H + TRACK_H * 0.56;
-      const maxAmp = TRACK_H * 0.36;
-      const freqA = 0.018 + (t % 9) * 0.004;
-      const freqB = 0.11 + (t % 7) * 0.03;
+      for (let t = 0; t < MAX_TRACKS; t++) {
+        const y = t * TRACK_H + 1;
+        for (let c = 0; c < 4; c++) {
+          const cx = c * (WORLD_WIDTH * 0.25) + ((t * 37) % 140) + 12;
+          const cw = WORLD_WIDTH * 0.22 - ((t * 19) % 80);
+          n = writeInst(d, n, cx, y, cw, TRACK_H - 2, C_CLIP_BG, 0.82, 2);
+          n = writeInst(d, n, cx, y, cw, 2.5, (t % 3 === 0) ? C_MINT : C_CLIP_HDR, 0.92, 1);
+        }
+      }
 
-      for (let k = 0; k < perTrack && n < MAX_STATIC_INSTANCES; k++) {
-        const x = 12 + k * stepX;
-        const r = nextRand();
-        if (isMidi) {
-          const pitchLane = (Math.floor(Math.sin(k * freqA + t) * 4 + 4 + r * 2) % 6);
-          const ny = t * TRACK_H + 4 + pitchLane * 2.1;
-          const nw = Math.max(1.2, stepX * (0.65 + r * 0.28));
-          const col = (r > 0.72) ? C_MINT_BRIGHT : C_MINT;
-          n = writeInst(d, n, x, ny, nw, 1.8, col, 0.92, 1);
-        } else {
-          // Transient-shaped stereo audio waveform mipmap peak bar
-          const beatEnv = 0.35 + 0.65 * Math.pow(Math.abs(Math.sin(k * freqA + t * 0.4)), 1.6);
-          const fine = 0.55 + 0.45 * Math.abs(Math.cos(k * freqB + r * 1.2));
-          const h = Math.max(1.5, maxAmp * 2.0 * beatEnv * fine);
-          const w = Math.max(1.0, stepX * 0.78);
-          const col = (beatEnv * fine > 0.84) ? C_MINT_BRIGHT : (t & 1) ? C_MINT : C_MINT_DEEP;
-          n = writeInst(d, n, x, midY - h * 0.5, w, h, col, 0.88, 0);
+      const remaining = Math.max(0, this.targetPrimitives - n);
+      const perTrack = Math.floor(remaining / MAX_TRACKS);
+      const stepX = (WORLD_WIDTH - 24) / Math.max(1, perTrack);
+
+      let seed = 0x1337BEEF;
+      const nextRand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+
+      for (let t = 0; t < MAX_TRACKS; t++) {
+        const isMidi = (t % 4) === 1;
+        const midY = t * TRACK_H + TRACK_H * 0.56;
+        const maxAmp = TRACK_H * 0.36;
+        const freqA = 0.018 + (t % 9) * 0.004;
+        const freqB = 0.11 + (t % 7) * 0.03;
+
+        for (let k = 0; k < perTrack && n < MAX_STATIC_INSTANCES; k++) {
+          const x = 12 + k * stepX;
+          const r = nextRand();
+          if (isMidi) {
+            const pitchLane = (Math.floor(Math.sin(k * freqA + t) * 4 + 4 + r * 2) % 6);
+            const ny = t * TRACK_H + 4 + pitchLane * 2.1;
+            const nw = Math.max(1.2, stepX * (0.65 + r * 0.28));
+            const col = (r > 0.72) ? C_MINT_BRIGHT : C_MINT;
+            n = writeInst(d, n, x, ny, nw, 1.8, col, 0.92, 1);
+          } else {
+            const beatEnv = 0.35 + 0.65 * Math.pow(Math.abs(Math.sin(k * freqA + t * 0.4)), 1.6);
+            const fine = 0.55 + 0.45 * Math.abs(Math.cos(k * freqB + r * 1.2));
+            const h = Math.max(1.5, maxAmp * 2.0 * beatEnv * fine);
+            const w = Math.max(1.0, stepX * 0.78);
+            const col = (beatEnv * fine > 0.84) ? C_MINT_BRIGHT : (t & 1) ? C_MINT : C_MINT_DEEP;
+            n = writeInst(d, n, x, midY - h * 0.5, w, h, col, 0.88, 0);
+          }
         }
       }
     }
@@ -661,7 +693,7 @@ export class FlodiumGpuRenderer {
     // 0.5 Interactive Arrangement Clips (Tracks 0..15 + split/duplicated/merged clips)
     const clips = this.overlayClips;
     const selIds = this.selectedClipIds || new Set();
-    for (let i = 0; i < clips.length && n + 20 < MAX_DYNAMIC_INSTANCES; i++) {
+    for (let i = 0; i < clips.length && n + 40 < MAX_DYNAMIC_INSTANCES; i++) {
       const c = clips[i];
       const r = this.getClipScreenRect(c);
       if (r.x + r.w < 0 || r.x > clipRight || r.y + r.h < 0 || r.y > H) continue;
@@ -681,20 +713,40 @@ export class FlodiumGpuRenderer {
       n = writeInst(d, n, cx0, r.y, cw, r.h, bodyCol, isMuted ? 0.55 : (isSel ? 0.94 : 0.84), 2);
       n = writeInst(d, n, cx0, r.y, cw, 3.0, hdrCol, isMuted ? 0.55 : 0.95, 1);
 
-      // Audio clip fade-in/fade-out slope markers
+      // Audio clip flat waveform silhouette + fade-in/fade-out slope markers
       if (!isMidi) {
+        const barCount = Math.min(28, Math.max(4, Math.floor(cw / 6)));
+        const step = cw / barCount;
+        const innerH = Math.max(4, r.h - 6);
+        const midY = r.y + 4 + innerH * 0.5;
+        const seedBase = ((c.poolId || 0) + 1) * 1.7 + (c.srcOffsetSec || 0) * 3.1;
+        const wCol = isMuted ? C_BORDER : C_MINT;
+        for (let bi = 0; bi < barCount && n < MAX_DYNAMIC_INSTANCES; bi++) {
+          const u = (bi + 0.5) / barCount;
+          const env = 0.28 + 0.72 * Math.abs(Math.sin(seedBase + u * Math.PI * 5.0 + (c.engineId || 0) * 0.6));
+          const fine = 0.55 + 0.45 * Math.abs(Math.cos(seedBase * 2.1 + u * Math.PI * 13.0));
+          const bh = Math.max(2, innerH * env * fine * 0.9);
+          n = writeInst(d, n, cx0 + bi * step + 1, midY - bh * 0.5, Math.max(1.2, step - 2), bh, wCol, isMuted ? 0.28 : 0.58, 0);
+        }
+
         const fiW = Math.min(cw * 0.45, this.beatToWorldX(c.fadeInBeats || 0) * this.zoomX);
         const foW = Math.min(cw * 0.45, this.beatToWorldX(c.fadeOutBeats || 0) * this.zoomX);
         if (fiW > 2) {
           for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
             const frac = (s + 1) / 3;
-            n = writeInst(d, n, r.x + fiW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, fiW / 3), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
+            const fx = r.x + fiW * (s / 3);
+            if (fx >= cx0 && fx <= cx1) {
+              n = writeInst(d, n, fx, r.y + r.h * (1 - frac), Math.max(1.5, Math.min(cx1 - fx, fiW / 3)), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
+            }
           }
         }
         if (foW > 2) {
           for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
             const frac = (3 - s) / 3;
-            n = writeInst(d, n, r.x + r.w - foW + foW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, foW / 3), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
+            const fx = r.x + r.w - foW + foW * (s / 3);
+            if (fx >= cx0 && fx <= cx1) {
+              n = writeInst(d, n, fx, r.y + r.h * (1 - frac), Math.max(1.5, Math.min(cx1 - fx, foW / 3)), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
+            }
           }
         }
       } else if (c.notes && c.notes.length > 0 && cw > 14) {
@@ -757,10 +809,11 @@ export class FlodiumGpuRenderer {
     n = writeInst(d, n, px, 0, METER_STRIP_W, H, C_PANEL, 0.999, 0);
     n = writeInst(d, n, px, 0, 1, H, C_BORDER, 0.999, 0);
 
-    // 3. 64-Track live stereo peak meters aligned to camera Y / zoomY
+    // 3. Live stereo peak meters aligned to camera Y / zoomY
     const meterX = px + 10;
     const meterW = METER_STRIP_W - 20;
-    for (let t = 0; t < MAX_TRACKS; t++) {
+    const meterRows = this.benchmarkMode ? MAX_TRACKS : Math.min(MAX_TRACKS, this.visibleTrackCount);
+    for (let t = 0; t < meterRows; t++) {
       const sy = (t * TRACK_H - this.camY) * this.zoomY;
       const sh = TRACK_H * this.zoomY;
       if (sy + sh < 0 || sy > H - 108) continue;

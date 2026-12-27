@@ -258,7 +258,7 @@ def main():
             page.goto(url, wait_until="networkidle")
             page.wait_for_timeout(400)
 
-            # 1. Boot & Isolation Gate + Canvas Non-Blank
+            # 1. Clean Startup & Isolation Gate + Zero Fake Background Waveforms
             sab_text = page.locator("#sab-badge").inner_text()
             gpu_text = page.locator("#gate-gpu").inner_text()
             opfs_text = page.locator("#opfs-badge").inner_text()
@@ -266,13 +266,25 @@ def main():
             check("Boot GPU backend initialized", any(x in gpu_text for x in ("WebGL2", "WebGPU")), gpu_text)
             check("Boot storage initialized", opfs_text in ("OPFS", "LocalStorage"), opfs_text)
 
+            check("Startup defaults to exactly 4 tracks (2 MIDI + 2 Audio)",
+                  page.locator(".th-row").count() == 4
+                  and page.locator(".th-badge:not(.audio)").count() == 2
+                  and page.locator(".th-badge.audio").count() == 2)
+            check("Startup starts with 0 clips (empty arrangement)",
+                  "No clip" in page.locator("#clip-inspector").inner_text()
+                  and page.locator('[data-pr-clip] option').inner_text().strip() == "(no MIDI clips)")
+            check("Arrange mode enabled by default",
+                  "active" in (page.locator("#tog-seq").get_attribute("class") or ""))
+            check("Play button shows 'Play' in DAW mode",
+                  page.locator("#btn-audio").inner_text().strip() == "Play")
+
             canvas_info = page.evaluate("""() => {
               const c = document.getElementById('gpu-canvas');
               const gl = c.getContext('webgl2');
               let nonBg = 0;
               if (gl) {
                 const px = new Uint8Array(64 * 64 * 4);
-                gl.readPixels(100, 100, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                gl.readPixels(100, 80, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
                 for (let i = 0; i < px.length; i += 4) {
                   if (px[i] > 20 || px[i+1] > 28 || px[i+2] > 30) nonBg++;
                 }
@@ -280,8 +292,16 @@ def main():
               return { w: c.width, h: c.height, nonBg, hasGl: !!gl };
             }""")
             check("GPU canvas backing size valid", canvas_info["w"] >= 320 and canvas_info["h"] >= 200, str(canvas_info))
+            check("Clean void below Track 4 (zero fake waveforms)", canvas_info["nonBg"] == 0, str(canvas_info))
 
-            # 2. Live audition BEFORE clicking Play (auto-boot audio via piano key!)
+            # Verify Track 01 itself is removable & Undo restores it
+            check("Track 01 shows remove button", page.locator('[data-th-rem="0"]').count() == 1)
+            page.locator('[data-th-rem="0"]').click()
+            check("Removing Track 01 reduces count 4 -> 3", page.locator(".th-row").count() == 3)
+            page.click("#btn-undo")
+            check("Undo restores Track 01 back to 4 tracks", page.locator(".th-row").count() == 4)
+
+            # 2. Live audition BEFORE clicking Play (auto-boot audio directly on Track 01 VA Synth!)
             page.click("#tab-devices")
             page.wait_for_timeout(150)
             page.locator('[data-note="60"]').dispatch_event("pointerdown")
@@ -292,65 +312,38 @@ def main():
             after_rel = wait_audio_rms(page, max_rms=0.002, timeout_s=2.5)
             check("Piano key release decays to silence", after_rel and after_rel["rms"] <= 0.01, str(after_rel))
 
-            # Check typing in #proj-name does NOT trigger notes or splits
-            page.click("#tab-project")
-            page.locator("#proj-name").fill("BassSession")
-            page.wait_for_timeout(150)
-            check("Typing 'S' in input does not split clip", "Bass · Dm" in page.locator("#clip-inspector").inner_text())
-
-            # 3. Play 64-Ch / Stop / Rewind / Rapid Click Stability
-            page.click("#btn-audio")
-            live = wait_audio_rms(page, min_rms=0.005, timeout_s=8.0)
-            check("Play 64-Ch streams finite non-silent audio", live and live["ok"] and live["rms"] >= 0.005, str(live))
-            clk1 = page.locator("#clock-readout").inner_text()
-            page.wait_for_timeout(650)
-            clk2 = page.locator("#clock-readout").inner_text()
-            check("Transport clock advances during playback", clk1 != clk2, f"{clk1} -> {clk2}")
-
-            page.click("#tab-perf")
-            page.wait_for_timeout(300)
-            heap_txt = page.locator("#val-heap").inner_text()
-            check("AudioWorklet WASM heap delta == 0 B", heap_txt.strip() == "0 B", heap_txt)
-
-            # Rapid toggle stability (no duplicate AudioContext!)
-            for _ in range(6):
-                page.click("#btn-audio")
-                page.wait_for_timeout(40)
-            if page.locator("#btn-audio").inner_text().strip() == "Stop":
-                page.click("#btn-audio")
-            page.click("#btn-rewind")
-            ctx_count = page.evaluate("() => window.__flodiumAudioContexts.length")
-            check("Rapid Play/Stop keeps single AudioContext", ctx_count == 1, str(ctx_count))
-            clk_rw = page.locator("#clock-readout").inner_text().strip()
-            check("Rewind resets clock to 001.1.00", clk_rw == "001.1.00", clk_rw)
-
-            # 4. Track Channels: + MIDI, + Audio, headers, clip creation, remove
+            # 3. Track Channels: + MIDI, + Audio, headers, clip creation, remove
             th_count0 = page.locator(".th-row").count()
             page.click("#btn-add-midi-track")
             page.click("#btn-add-audio-track")
             th_count1 = page.locator(".th-row").count()
             check("+ MIDI and + Audio add track headers", th_count1 == th_count0 + 2, f"{th_count0} -> {th_count1}")
-            # Add clip on newly created Audio track via header + button
             page.locator(f'[data-th-add="{th_count1 - 1}"]').click()
             insp_new_aud = page.locator("#clip-inspector").inner_text()
             check("Header + creates Audio clip on Audio track", "AUDIO" in insp_new_aud and f"CH {th_count1:02d}" in insp_new_aud, insp_new_aud)
-            # Remove last track cleanly
             page.locator(f'[data-th-rem="{th_count1 - 1}"]').click()
             check("Remove track decrements track count", page.locator(".th-row").count() == th_count0 + 1)
 
-            # 5. Arrangement Clip Operations: Double-click, Split, Bare S, Dup, Merge, Mute, Copy/Paste, Delete
+            # 4. Arrangement Clip Operations: Create on CH 01, Split, Merge, Bare S, Typing S, Dup, Mute, Cut/Paste, Delete, Double-click
             page.click("#tab-pianoroll")
-            page.locator('[data-pr-clip]').select_option("m0")
-            # Select m0 via header & test Split via Shift+S
+            page.locator('[data-th-add="0"]').click()
+            check("Header + creates MIDI clip on CH 01", "MIDI" in page.locator("#clip-inspector").inner_text() and "CH 01" in page.locator("#clip-inspector").inner_text())
+
             page.click("#btn-split")
             insp_split = page.locator("#clip-inspector").inner_text()
             check("Split MIDI creates [R#] clip with offsetBeats", "[R" in insp_split and "off " in insp_split, insp_split)
 
-            # Merge back using Ctrl+J (Wait: click Merge button in inspector for direct trigger)
             page.locator('[data-insp-merge]').click()
             page.wait_for_timeout(150)
             insp_merged = page.locator("#clip-inspector").inner_text()
             check("Merge MIDI consolidates fragments into [Merged]", "[Merged]" in insp_merged and "off 0.00B" in insp_merged, insp_merged)
+
+            # Check typing in #proj-name does NOT split clip
+            page.click("#tab-project")
+            page.locator("#proj-name").fill("BassSession")
+            page.wait_for_timeout(120)
+            check("Typing 'S' in input does not split clip", "[Merged]" in page.locator("#clip-inspector").inner_text())
+            page.click("#tab-pianoroll")
 
             # Bare 'S' plays note D4 and does NOT split!
             before_opts = page.locator('[data-pr-clip] option').count()
@@ -359,16 +352,13 @@ def main():
             after_opts = page.locator('[data-pr-clip] option').count()
             check("Bare 'S' does NOT split clip", before_opts == after_opts, f"{before_opts} vs {after_opts}")
 
-            # Duplicate clip via inspector Dup button
             page.locator('[data-insp-dup]').click()
             page.wait_for_timeout(100)
             check("Duplicate clip adds clip option", page.locator('[data-pr-clip] option').count() == before_opts + 1)
 
-            # Mute clip via inspector Mute button
             page.locator('[data-insp-mute]').click()
             check("Mute clip toggles button to Unmute", page.locator('[data-insp-mute]').inner_text().strip() == "Unmute")
 
-            # Cut + Paste clip via shortcuts
             count_before_cut = page.locator('[data-pr-clip] option').count()
             page.keyboard.press("Control+x")
             page.wait_for_timeout(80)
@@ -377,18 +367,17 @@ def main():
             page.wait_for_timeout(80)
             check("Ctrl+V pastes clip back", page.locator('[data-pr-clip] option').count() == count_before_cut)
 
-            # Delete clip
             page.locator('[data-insp-del]').click()
             page.wait_for_timeout(80)
             check("Delete clip removes clip", page.locator('[data-pr-clip] option').count() == count_before_cut - 1)
 
-            # Double-click empty lane on timeline creates new clip
+            # Double-click empty lane on CH 05 (the + MIDI track added in step 3)
             box = page.locator("#gpu-canvas").bounding_box()
             page.mouse.dblclick(box["x"] + 500, box["y"] + 4 * 26 + 10)
             page.wait_for_timeout(120)
             check("Double-click empty lane creates clip on CH 05", "CH 05" in page.locator("#clip-inspector").inner_text())
 
-            # 6. Piano Roll: Expand / Normal / Hide, H+/H-/V+/V-, Write Note, Duplicate Notes, Quantize, Scale Lock, Expr Lane
+            # 5. Piano Roll: Expand / Normal / Hide, H+/H-/V+/V-, Write Note, Duplicate Notes, Quantize, Scale Lock, Expr Lane
             h_norm = page.locator(".bottom-dock").bounding_box()["height"]
             page.click("#btn-expand-dock")
             page.wait_for_timeout(180)
@@ -403,7 +392,6 @@ def main():
             page.locator('[data-pr-vzoom-in]').click()
             page.locator('[data-pr-vzoom-out]').click()
 
-            # Write note via click on grid & verify note count increments
             pr_box = page.locator('[data-pr-canvas]').bounding_box()
             sel_txt0 = page.locator('[data-pr-clip] option:checked').inner_text()
             page.mouse.click(pr_box["x"] + pr_box["width"] * 0.72, pr_box["y"] + pr_box["height"] * 0.45)
@@ -411,7 +399,6 @@ def main():
             sel_txt1 = page.locator('[data-pr-clip] option:checked').inner_text()
             check("Writing note on Piano Roll increments note count", sel_txt1 != sel_txt0, f"{sel_txt0} -> {sel_txt1}")
 
-            # Plain click on Undo check (make sure Undo count works cleanly)
             page.locator('[data-pr-dup]').click()
             page.wait_for_timeout(100)
             sel_txt2 = page.locator('[data-pr-clip] option:checked').inner_text()
@@ -428,7 +415,7 @@ def main():
             page.wait_for_timeout(100)
             check("Scale Lock, Quantize, and CC1 drag-paint succeed", True)
 
-            # 7. Device Rack: Instrument switching, Macro persistence across tracks, Add & Remove Filters/Drive/EQ/Comp
+            # 6. Device Rack: Instrument switching, Macro persistence across tracks, Add & Remove Filters/Drive/EQ/Comp
             page.click("#tab-devices")
             page.wait_for_timeout(100)
             page.locator('[data-ch-sel]').select_option("0")
@@ -440,13 +427,11 @@ def main():
             kept_cutoff = page.locator('[data-macro="0"]').input_value()
             check("Instrument macro persists across track switch", kept_cutoff == "4200", kept_cutoff)
 
-            # Switch to Sampler -> Load WAV button appears; switch back to VA -> disappears
             page.locator('[data-src-sel]').select_option("3")
             check("Load WAV visible on Stereo Sampler", page.locator('[data-load-pcm]').count() == 1)
             page.locator('[data-src-sel]').select_option("1")
             check("Load WAV hidden on VA Synth", page.locator('[data-load-pcm]').count() == 0)
 
-            # Add Low-Pass Filter, High-Pass Filter, Warm Drive
             page.locator('[data-add-fx-sel]').select_option("lp")
             page.click("#btn-add-fx")
             page.locator('[data-add-fx-sel]').select_option("hp")
@@ -455,20 +440,17 @@ def main():
             page.click("#btn-add-fx")
             check("Add Filters & Drive renders insert cards", page.locator('[data-filter-slot]').count() == 2 and page.locator('.drive-card').count() == 1)
 
-            # Bypass then remove first filter
             page.locator('[data-flt-bypass="0"]').click()
             check("Filter bypass toggles OFF", page.locator('[data-flt-bypass="0"]').inner_text().strip() == "OFF")
             page.locator('[data-flt-remove="0"]').click()
             check("Filter remove deletes insert card", page.locator('[data-filter-slot]').count() == 1)
 
-            # Remove & re-add EQ-4 card
             page.locator('[data-eq-rem]').click()
             check("Remove EQ-4 removes EQ card", page.locator('.eq-card').count() == 0)
             page.locator('[data-add-fx-sel]').select_option("eq")
             page.click("#btn-add-fx")
             check("Re-add EQ-4 restores EQ card", page.locator('.eq-card').count() == 1)
 
-            # Convolver topbar/rack sync
             page.locator('[data-conv-tog]').click()
             check("Convolver rack toggle syncs topbar", "active" in (page.locator("#tog-conv").get_attribute("class") or ""))
 
@@ -484,7 +466,7 @@ def main():
             page.click("#btn-midi-panic")
             check("MIDI Panic resets message", "All Notes Off" in page.locator("#midi-last-msg").inner_text())
 
-            # 8. Mixer State + Undo/Redo + Bus Cycle Rejection + PDC badge
+            # 7. Mixer State + Undo/Redo + Bus Cycle Rejection
             page.click("#tab-mixer")
             ch1_strip = page.locator('.strip[data-track-idx="0"]')
             ch1_strip.locator('[data-m]').click()
@@ -495,20 +477,18 @@ def main():
             ch1_strip.locator('[data-lat]').select_option("64")
             check("Mixer controls mutate DOM state", "active" in (ch1_strip.locator('[data-m]').get_attribute("class") or ""))
 
-            # Bus routing cycle rejection: Bus 0 -> Bus 1, then Bus 1 -> Bus 0 MUST revert!
             b0_out = page.locator('.bus-strip[data-bus-idx="0"] [data-out]')
             b1_out = page.locator('.bus-strip[data-bus-idx="1"] [data-out]')
             b0_out.select_option("1")
             b1_out.select_option("0")
             check("Bus routing cycle rejected & dropdown reverted", b1_out.input_value() == "8", b1_out.input_value())
 
-            # Undo restores Bus 0 routing & Mixer state; Redo reapplies!
             page.click("#btn-undo")
             check("Undo reverts Bus 0 Out dropdown", page.locator('.bus-strip[data-bus-idx="0"] [data-out]').input_value() == "8")
             page.click("#btn-redo")
             check("Redo reapplies Bus 0 Out dropdown", page.locator('.bus-strip[data-bus-idx="0"] [data-out]').input_value() == "1")
 
-            # 9. Import valid custom WAV, Save to OPFS, FULL RELOAD, Load from OPFS, Verify Mixer + Macros + Filters + Clips!
+            # 8. Import WAV, Save to OPFS, FULL RELOAD, Load from OPFS, JSON Export/Import
             wav_path = os.path.join(dl_dir, "custom_440.wav")
             with open(wav_path, "wb") as f:
                 f.write(make_test_wav_bytes(440.0, frames=8000))
@@ -540,7 +520,6 @@ def main():
             st_saved = wait_status_contains('Saved "E2E Persist Check"', 6.0)
             check("Project saved to OPFS/LocalStorage", 'Saved "E2E Persist Check"' in st_saved, st_saved)
 
-            # Full page reload!
             page.reload(wait_until="networkidle")
             page.wait_for_timeout(450)
             page.click("#tab-project")
@@ -562,7 +541,6 @@ def main():
             check("OPFS reload restores remaining insert Filter card", page.locator('[data-filter-slot]').count() == 1)
             check("OPFS reload restores Warm Drive card", page.locator('.drive-card').count() == 1)
 
-            # 10. JSON Export -> Corrupt Import error -> Reset -> Valid Import
             page.click("#tab-project")
             with page.expect_download() as dl_json:
                 page.click("#btn-json-export")
@@ -575,15 +553,60 @@ def main():
             st_bad_json = wait_status_contains("error", 6.0)
             check("Corrupt JSON import reports error", "error" in st_bad_json.lower(), st_bad_json)
             page.click("#btn-proj-reset")
-            check("Project Reset restores default name", page.locator("#proj-name").input_value() == "Flodium Session")
+            check("New Empty restores default name", page.locator("#proj-name").input_value() == "Flodium Session")
+            check("New Empty clears all clips", "No clip" in page.locator("#clip-inspector").inner_text())
             page.locator("#inp-json-import").set_input_files(json_path)
             wait_status_contains("Imported exported.flodium.json", 6.0)
             check("JSON Import restores saved session name", page.locator("#proj-name").input_value() == "E2E Persist Check")
 
-            # 11. Offline Bounce WAV (Master PCM24) + MIDI Export binary verification!
-            # First reset to clean audible seeded session so Master isn't muted by CH 01 mute test above
-            page.click("#btn-proj-reset")
-            page.click("#tog-seq")  # Enable Arrange for musical bounce
+            # 9. Load Demo Session -> Play / Clock / Rewind / Rapid Toggle / Offline Bounce WAV / MIDI Export
+            page.click("#btn-load-demo")
+            wait_status_contains("Loaded Flodium Demo", 6.0)
+            check("Load Demo loads 4 tracks and 5 clips",
+                  page.locator(".th-row").count() == 4
+                  and "VA Bass · Dm" in page.locator("#clip-inspector").inner_text())
+
+            page.click("#btn-audio")
+            live = wait_audio_rms(page, min_rms=0.005, timeout_s=8.0)
+            check("Demo Play streams finite non-silent audio", live and live["ok"] and live["rms"] >= 0.005, str(live))
+            clk1 = page.locator("#clock-readout").inner_text()
+            page.wait_for_timeout(650)
+            clk2 = page.locator("#clock-readout").inner_text()
+            check("Transport clock advances during playback", clk1 != clk2, f"{clk1} -> {clk2}")
+
+            page.click("#tab-perf")
+            page.wait_for_timeout(250)
+            heap_txt = page.locator("#val-heap").inner_text().strip()
+            check("AudioWorklet WASM heap delta == 0 B", heap_txt == "0 B", heap_txt)
+
+            for _ in range(6):
+                page.click("#btn-audio")
+                page.wait_for_timeout(40)
+            if page.locator("#btn-audio").inner_text().strip() == "Stop":
+                page.click("#btn-audio")
+            page.click("#btn-rewind")
+            ctx_count = page.evaluate("() => window.__flodiumAudioContexts.length")
+            check("Rapid Play/Stop keeps single AudioContext", ctx_count == 1, str(ctx_count))
+            clk_rw = page.locator("#clock-readout").inner_text().strip()
+            check("Rewind resets clock to 001.1.00", clk_rw == "001.1.00", clk_rw)
+
+            # 10. Benchmark Mode Toggle (64-Ch / 120k GPU stress test on demand in Perf tab)
+            page.click("#btn-bench-mode")
+            page.wait_for_timeout(300)
+            check("Benchmark Mode updates Play button to Play 64-Ch", page.locator("#btn-audio").inner_text().strip() == "Play 64-Ch")
+            check("Benchmark Mode enables 100k+ GPU primitives", "k prims" in page.locator("#sub-gpu").inner_text(), page.locator("#sub-gpu").inner_text())
+            page.click("#btn-audio")
+            bench_live = wait_audio_rms(page, min_rms=0.005, timeout_s=8.0)
+            check("Benchmark 64-Ch streams finite non-silent audio", bench_live and bench_live["ok"] and bench_live["rms"] >= 0.005, str(bench_live))
+            b_heap_txt = page.locator("#val-heap").inner_text().strip()
+            check("Benchmark WASM heap delta == 0 B", b_heap_txt == "0 B", b_heap_txt)
+            page.click("#btn-audio")
+            page.click("#btn-bench-mode")
+            page.wait_for_timeout(250)
+            check("Disabling Benchmark Mode restores DAW Play label", page.locator("#btn-audio").inner_text().strip() == "Play")
+
+            # 11. Offline Bounce WAV (Master PCM24) + MIDI Export binary verification on Demo session
+            page.click("#tab-project")
             page.locator("#sel-bounce-scope").select_option("master")
             page.locator("#sel-bounce-len").select_option("8")
             page.locator("#sel-bounce-fmt").select_option("pcm24")

@@ -169,8 +169,13 @@ export class DeviceRackController {
     this.root = rootEl;
     this.hooks = hooks;
     this.selectedTrack = 0;
-    this.trackCount = 8;
-    this.sourceKinds = Array.from({ length: INST_TRACKS }, () => SRC_POLYBLEP);
+    this.trackCount = 4;
+    this.sourceKinds = Array.from({ length: INST_TRACKS }, (_, i) => {
+      if (i === 0) return SRC_VA_SYNTH;
+      if (i === 1) return SRC_FM_SYNTH;
+      if (i === 2 || i === 3) return SRC_AUDIO_CLIP;
+      return SRC_VA_SYNTH;
+    });
     this.presets = Array.from({ length: INST_TRACKS }, () => 0);
     this.macros = Array.from({ length: INST_TRACKS }, () => makeDefaultMacros());
     this.eqBands = Array.from({ length: INST_TRACKS }, (_, i) => makeDefaultEqBands(i));

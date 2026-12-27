@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FLODIUM — Blood WASM DAW (Phase 4: OPFS, Offline Bounce &amp; Undo/Redo)</title>
+  <title>FLODIUM — Blood WASM DAW</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -19,7 +19,7 @@
 
       <div class="transport">
         <button id="btn-rewind" title="Return to 1.1.1">|&lt;</button>
-        <button id="btn-audio" class="primary">Play 64-Ch</button>
+        <button id="btn-audio" class="primary">Play</button>
         <div id="clock-readout" class="clock-box">001.1.00</div>
 
         <div class="control-group">
@@ -29,7 +29,7 @@
         </div>
 
         <div class="control-group">
-          <button id="tog-seq" class="toggle" title="Enable Arrangement MIDI &amp; Audio Clip playback">Arrange</button>
+          <button id="tog-seq" class="toggle active" title="Enable Arrangement MIDI &amp; Audio Clip playback">Arrange</button>
           <button id="tog-rec" class="toggle rec-btn" title="Arm MIDI Clip recording">Rec</button>
           <button id="tog-punch" class="toggle" title="Enable Punch-In/Out recording window (beats 4–12)">Punch</button>
           <button id="btn-split" title="Split selected clip with equal-power crossfade (Shift+S)">Split</button>
@@ -44,8 +44,6 @@
         </div>
 
         <div class="control-group">
-          <label for="sl-tracks">Ch <span id="lbl-tracks">64</span></label>
-          <input id="sl-tracks" type="range" min="1" max="64" value="64" />
           <label for="sl-gain">Out <span id="lbl-gain">0.72</span></label>
           <input id="sl-gain" type="range" min="0" max="120" value="72" />
         </div>
@@ -56,12 +54,6 @@
           <button id="tog-rev" class="toggle active">FDN Rev</button>
           <button id="tog-conv" class="toggle">Conv IR</button>
           <button id="tog-lim" class="toggle active">TP Lim</button>
-        </div>
-
-        <div class="control-group">
-          <label for="sl-prims">GPU <span id="lbl-prims">120k</span></label>
-          <input id="sl-prims" type="range" min="50" max="240" step="10" value="120" />
-          <button id="btn-reset">Reset</button>
         </div>
       </div>
     </header>
@@ -87,7 +79,7 @@
         <div class="dock-tabs">
           <button id="tab-pianoroll" class="dock-tab active">Piano Roll</button>
           <button id="tab-devices" class="dock-tab">Device Chain &amp; FX</button>
-          <button id="tab-mixer" class="dock-tab">Mixer &amp; Routing (64 Ch + 8 Buses)</button>
+          <button id="tab-mixer" class="dock-tab">Mixer &amp; Routing</button>
           <button id="tab-project" class="dock-tab">Project &amp; Export</button>
           <button id="tab-perf" class="dock-tab">Performance Gate HUD</button>
         </div>
@@ -131,7 +123,8 @@
               <button id="btn-json-export">Export JSON</button>
               <label class="file-btn">Import JSON<input id="inp-json-import" type="file" accept="application/json,.json" hidden /></label>
               <label class="file-btn">Import Audio<input id="inp-audio-import" type="file" accept="audio/*" hidden /></label>
-              <button id="btn-proj-reset">New / Reset</button>
+              <button id="btn-proj-reset">New Empty</button>
+              <button id="btn-load-demo">Load Demo</button>
             </div>
           </section>
 
@@ -144,11 +137,11 @@
               <span>Scope</span>
               <select id="sel-bounce-scope" class="p4-select">
                 <option value="master" selected>Master Mix</option>
-                <option value="stem:0">Stem CH 01 (VA)</option>
-                <option value="stem:1">Stem CH 02 (FM)</option>
-                <option value="stem:2">Stem CH 03 (Sampler)</option>
-                <option value="stem:3">Stem CH 04 (Audio)</option>
-                <option value="stems-all">All Stems (CH 01–04)</option>
+                <option value="stem:0">Stem CH 01 (1 MIDI)</option>
+                <option value="stem:1">Stem CH 02 (2 MIDI)</option>
+                <option value="stem:2">Stem CH 03 (3 Audio)</option>
+                <option value="stem:3">Stem CH 04 (4 Audio)</option>
+                <option value="stems-all">All Stems</option>
               </select>
             </div>
             <div class="p4-row">
@@ -188,59 +181,69 @@
       </div>
 
       <div id="pane-perf" class="dock-pane">
-        <div class="gate-dock">
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">DSP Budget (64ch)</span>
-              <span id="gate-budget" class="badge">IDLE</span>
-            </div>
-            <div id="val-budget" class="metric-val">-- %</div>
-            <div id="sub-budget" class="metric-sub">Target &lt; 30% (&lt; 800 µs / 2667 µs)</div>
+        <div class="perf-wrap">
+          <div class="perf-toolbar">
+            <button id="btn-bench-mode" class="toggle" title="Toggle 64-Ch PolyBLEP + 120k GPU stress benchmark">64-Ch / 120k Benchmark</button>
+            <label for="sl-tracks">Ch <span id="lbl-tracks">4</span></label>
+            <input id="sl-tracks" type="range" min="1" max="64" value="4" />
+            <label for="sl-prims">GPU <span id="lbl-prims">120k</span></label>
+            <input id="sl-prims" type="range" min="50" max="240" step="10" value="120" />
+            <button id="btn-reset">Reset Stats</button>
           </div>
-
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">Audio Dropouts</span>
-              <span id="gate-xruns" class="badge">IDLE</span>
+          <div class="gate-dock">
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">DSP Budget</span>
+                <span id="gate-budget" class="badge">IDLE</span>
+              </div>
+              <div id="val-budget" class="metric-val">-- %</div>
+              <div id="sub-budget" class="metric-sub">Target &lt; 30% (&lt; 800 µs / 2667 µs)</div>
             </div>
-            <div id="val-xruns" class="metric-val">0</div>
-            <div id="sub-xruns" class="metric-sub">0 / 0 blocks (48 kHz / 128 smpl)</div>
-          </div>
 
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">Audio Heap Growth</span>
-              <span id="gate-heap" class="badge">IDLE</span>
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">Audio Dropouts</span>
+                <span id="gate-xruns" class="badge">IDLE</span>
+              </div>
+              <div id="val-xruns" class="metric-val">0</div>
+              <div id="sub-xruns" class="metric-sub">0 / 0 blocks (48 kHz / 128 smpl)</div>
             </div>
-            <div id="val-heap" class="metric-val">0 B</div>
-            <div id="sub-heap" class="metric-sub">Blood WASM SIMD128 (0 alloc)</div>
-          </div>
 
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">GPU Canvas</span>
-              <span id="gate-gpu" class="badge">INIT</span>
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">Audio Heap Growth</span>
+                <span id="gate-heap" class="badge">IDLE</span>
+              </div>
+              <div id="val-heap" class="metric-val">0 B</div>
+              <div id="sub-heap" class="metric-sub">Blood WASM SIMD128 (0 alloc)</div>
             </div>
-            <div id="val-fps" class="metric-val">-- FPS</div>
-            <div id="sub-gpu" class="metric-sub">WebGPU/WebGL2 · 120k prims</div>
-          </div>
 
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">Master Loudness</span>
-              <span id="gate-lufs" class="badge">BS.1770-4</span>
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">GPU Canvas</span>
+                <span id="gate-gpu" class="badge">INIT</span>
+              </div>
+              <div id="val-fps" class="metric-val">-- FPS</div>
+              <div id="sub-gpu" class="metric-sub">WebGPU/WebGL2 · clean DAW</div>
             </div>
-            <div id="val-lufs" class="metric-val">-70.0 LUFS</div>
-            <div id="sub-lufs" class="metric-sub">TP: -inf dBTP · GR: 0.0 dB</div>
-          </div>
 
-          <div class="metric-card">
-            <div class="metric-head">
-              <span class="metric-label">Overall Gate</span>
-              <span id="gate-overall" class="badge">READY</span>
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">Master Loudness</span>
+                <span id="gate-lufs" class="badge">BS.1770-4</span>
+              </div>
+              <div id="val-lufs" class="metric-val">-70.0 LUFS</div>
+              <div id="sub-lufs" class="metric-sub">TP: -inf dBTP · GR: 0.0 dB</div>
             </div>
-            <div id="val-overall" class="metric-val">STANDBY</div>
-            <div id="sub-overall" class="metric-sub">Press Play to stream live audio</div>
+
+            <div class="metric-card">
+              <div class="metric-head">
+                <span class="metric-label">Overall Gate</span>
+                <span id="gate-overall" class="badge">READY</span>
+              </div>
+              <div id="val-overall" class="metric-val">STANDBY</div>
+              <div id="sub-overall" class="metric-sub">Press Play to stream live audio</div>
+            </div>
           </div>
         </div>
       </div>

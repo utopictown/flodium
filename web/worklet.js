@@ -140,6 +140,9 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
       this.outLOff = ex.blood_alloc(BLOCK_SIZE * 4, 16) >>> 0;
       this.outROff = ex.blood_alloc(BLOCK_SIZE * 4, 16) >>> 0;
       this.telOff = ex.blood_alloc(TELEMETRY_FLOATS * 4, 16) >>> 0;
+      this.xferCap = 48000;
+      this.xferLOff = ex.blood_alloc(this.xferCap * 4, 16) >>> 0;
+      this.xferROff = ex.blood_alloc(this.xferCap * 4, 16) >>> 0;
 
       this.handle = ex.flodium_engine_create(sampleRate);
       ex.flodium_engine_set_playing(this.handle, 0);
@@ -157,66 +160,36 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
   }
 
   loadSamplerPcm(rootNote, loopStart, loopEnd, left, right, track = undefined) {
-    if (!left || left.length === 0) return;
-    const len = Math.min(48000, left.length);
-    const bytes = len * 4;
-    const pL = this.ex.blood_alloc(bytes, 16) >>> 0;
-    const pR = this.ex.blood_alloc(bytes, 16) >>> 0;
-    if (!pL || !pR) {
-      if (pL) this.ex.blood_free(pL, bytes);
-      if (pR) this.ex.blood_free(pR, bytes);
-      return;
-    }
+    if (!left || left.length === 0 || !this.xferLOff || !this.xferROff) return;
+    const len = Math.min(this.xferCap, left.length);
     const rArr = right && right.length >= len ? right : left;
-    new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
-    new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, this.xferLOff, len).set(left.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, this.xferROff, len).set(rArr.subarray(0, len));
     if (track !== undefined && typeof this.ex.flodium_engine_track_load_sampler_pcm === 'function') {
-      this.ex.flodium_engine_track_load_sampler_pcm(this.handle, track >>> 0, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+      this.ex.flodium_engine_track_load_sampler_pcm(this.handle, track >>> 0, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, this.xferLOff, len, this.xferROff, len);
     } else {
-      this.ex.flodium_engine_load_sampler_pcm(this.handle, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+      this.ex.flodium_engine_load_sampler_pcm(this.handle, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, this.xferLOff, len, this.xferROff, len);
     }
-    this.ex.blood_free(pL, bytes);
-    this.ex.blood_free(pR, bytes);
     this.refreshViews();
   }
 
   loadConvolverIr(left, right) {
-    if (!left || left.length === 0) return;
+    if (!left || left.length === 0 || !this.xferLOff || !this.xferROff) return;
     const len = Math.min(4096, left.length);
-    const bytes = len * 4;
-    const pL = this.ex.blood_alloc(bytes, 16) >>> 0;
-    const pR = this.ex.blood_alloc(bytes, 16) >>> 0;
-    if (!pL || !pR) {
-      if (pL) this.ex.blood_free(pL, bytes);
-      if (pR) this.ex.blood_free(pR, bytes);
-      return;
-    }
     const rArr = right && right.length >= len ? right : left;
-    new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
-    new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
-    this.ex.flodium_engine_load_convolver_ir(this.handle, pL, len, pR, len);
-    this.ex.blood_free(pL, bytes);
-    this.ex.blood_free(pR, bytes);
+    new Float32Array(this.ex.memory.buffer, this.xferLOff, len).set(left.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, this.xferROff, len).set(rArr.subarray(0, len));
+    this.ex.flodium_engine_load_convolver_ir(this.handle, this.xferLOff, len, this.xferROff, len);
     this.refreshViews();
   }
 
   loadAudioPool(poolId, left, right) {
-    if (!left || left.length < 4) return;
-    const len = Math.min(48000, left.length);
-    const bytes = len * 4;
-    const pL = this.ex.blood_alloc(bytes, 16) >>> 0;
-    const pR = this.ex.blood_alloc(bytes, 16) >>> 0;
-    if (!pL || !pR) {
-      if (pL) this.ex.blood_free(pL, bytes);
-      if (pR) this.ex.blood_free(pR, bytes);
-      return;
-    }
+    if (!left || left.length < 4 || !this.xferLOff || !this.xferROff) return;
+    const len = Math.min(this.xferCap, left.length);
     const rArr = right && right.length >= len ? right : left;
-    new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
-    new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
-    this.ex.flodium_engine_load_audio_pool(this.handle, poolId >>> 0, pL, len, pR, len);
-    this.ex.blood_free(pL, bytes);
-    this.ex.blood_free(pR, bytes);
+    new Float32Array(this.ex.memory.buffer, this.xferLOff, len).set(left.subarray(0, len));
+    new Float32Array(this.ex.memory.buffer, this.xferROff, len).set(rArr.subarray(0, len));
+    this.ex.flodium_engine_load_audio_pool(this.handle, poolId >>> 0, this.xferLOff, len, this.xferROff, len);
     this.refreshViews();
   }
 

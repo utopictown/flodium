@@ -24,6 +24,7 @@ import {
   CMD_SET_BUS_PARAMS,
   CMD_SET_SEQ_ENABLED,
   CMD_SET_RECORD_PUNCH,
+  CMD_SET_TRACK_SOURCE,
   CMD_RESET_DSP,
   FLAG_EQ,
   FLAG_COMP,
@@ -46,7 +47,7 @@ import {
 } from './shared_ring.js';
 import { FlodiumGpuRenderer } from './gpu_renderer.js';
 import { DeviceRackController } from './device_rack.js';
-import { ArrangementController } from './arrangement.js';
+import { ArrangementController, makeDemoClips } from './arrangement.js';
 import { PianoRollController } from './piano_roll.js';
 import { HistoryManager } from './history.js';
 import { ProjectStore, parseWavArrayBuffer } from './project_store.js';
@@ -71,14 +72,16 @@ let workletNode = null;
 let audioInitialized = false;
 let audioInitPromise = null;
 let isPlaying = false;
-let activeTracks = 64;
+let activeTracks = 4;
 let masterGain = 0.72;
 let dspFlags = FLAG_ALL;
 let bpm = 124;
 let loopEnabled = true;
 let metroEnabled = false;
 let autoEnabled = false;
-let seqEnabled = false;
+let seqEnabled = true;
+let benchmarkMode = false;
+let preBenchSnapshot = null;
 let recEnabled = false;
 let punchEnabled = false;
 const punchInBeat = 4.0;
@@ -113,14 +116,17 @@ const BUS_NAMES = [
 ];
 
 const INITIAL_TRACK_DEFS = [
+  { name: '1 MIDI', type: 'midi', defaultSrc: SRC_VA_SYNTH },
+  { name: '2 MIDI', type: 'midi', defaultSrc: SRC_FM_SYNTH },
+  { name: '3 Audio', type: 'audio', defaultSrc: SRC_AUDIO_CLIP },
+  { name: '4 Audio', type: 'audio', defaultSrc: SRC_AUDIO_CLIP },
+];
+
+const DEMO_TRACK_DEFS = [
   { name: 'VA Bass', type: 'midi', defaultSrc: SRC_VA_SYNTH },
   { name: 'FM Chords', type: 'midi', defaultSrc: SRC_FM_SYNTH },
   { name: 'Sampler', type: 'midi', defaultSrc: SRC_SAMPLER },
   { name: 'Audio Stems', type: 'audio', defaultSrc: SRC_AUDIO_CLIP },
-  { name: 'MIDI 05', type: 'midi', defaultSrc: SRC_VA_SYNTH },
-  { name: 'MIDI 06', type: 'midi', defaultSrc: SRC_FM_SYNTH },
-  { name: 'Audio 07', type: 'audio', defaultSrc: SRC_AUDIO_CLIP },
-  { name: 'Audio 08', type: 'audio', defaultSrc: SRC_AUDIO_CLIP },
 ];
 
 function makeTrackState(i, name, type) {
@@ -131,13 +137,13 @@ function makeTrackState(i, name, type) {
     mute: false,
     solo: false,
     pol: false,
-    gain: 0.085,
-    pan: -0.85 + 1.7 * (i / 63),
+    gain: 0.45,
+    pan: 0.0,
     width: 1.0,
     outBus: BUS_MASTER,
     scSrc: 0xFF,
     latency: 0,
-    sendRev: 0.18 + (i % 5) * 0.04,
+    sendRev: 0.12,
     sendPar: 0.0,
     meterEl: null,
   };
@@ -273,6 +279,20 @@ function selectTrack(idx, syncDeviceRack = true) {
   renderTrackHeaders();
 }
 
+function syncBounceScopeOptions() {
+  const sel = $('sel-bounce-scope');
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = [
+    '<option value="master">Master Mix</option>',
+    ...trackStates.map((st, i) => `<option value="stem:${i}">Stem CH ${String(i + 1).padStart(2, '0')} (${st.name})</option>`),
+    '<option value="stems-all">All Stems</option>',
+  ];
+  sel.innerHTML = opts.join('');
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  else sel.value = 'master';
+}
+
 function addInteractiveTrack(type) {
   if (trackStates.length >= INST_TRACKS) {
     setStatus(`Max ${INST_TRACKS} interactive tracks reached`);
@@ -282,6 +302,13 @@ function addInteractiveTrack(type) {
   const label = type === 'audio' ? `Audio ${String(idx + 1).padStart(2, '0')}` : `MIDI ${String(idx + 1).padStart(2, '0')}`;
   const st = makeTrackState(idx, label, type);
   trackStates.push(st);
+  if (!benchmarkMode) {
+    activeTracks = trackStates.length;
+    renderer.setTrackCount(trackStates.length);
+    if ($('sl-tracks')) $('sl-tracks').value = String(activeTracks);
+    if ($('lbl-tracks')) $('lbl-tracks').textContent = String(activeTracks);
+    if (sabI32) pushCommand(sabI32, CMD_SET_TRACKS, activeTracks);
+  }
   if (deviceRack) {
     deviceRack.sourceKinds[idx] = type === 'audio' ? SRC_AUDIO_CLIP : SRC_VA_SYNTH;
     deviceRack.setTrackCount(trackStates.length);
@@ -297,13 +324,14 @@ function addInteractiveTrack(type) {
   selectTrack(idx, true);
   buildMixerConsole();
   renderTrackHeaders();
+  syncBounceScopeOptions();
   commitHistory(`Add ${label}`);
   setStatus(`Added ${label} (${type.toUpperCase()} track)`);
   return st;
 }
 
 function removeInteractiveTrack(idx) {
-  if (idx < 4 || idx >= trackStates.length || trackStates.length <= 4) return;
+  if (idx < 0 || idx >= trackStates.length || trackStates.length <= 1) return;
   if (arrangement) arrangement.removeClipsOnTrack(idx);
   const removedName = trackStates[idx].name;
   trackStates.splice(idx, 1);
@@ -323,10 +351,12 @@ function removeInteractiveTrack(idx) {
   }
   if (deviceRack) {
     const devSt = deviceRack.getState();
-    devSt.sourceKinds.splice(idx, 1); devSt.sourceKinds.push(SRC_POLYBLEP);
+    const fallbackMacros = devSt.macros[0] ? structuredClone(devSt.macros[0]) : { [SRC_VA_SYNTH]: [], [SRC_FM_SYNTH]: [], [SRC_SAMPLER]: [] };
+    const fallbackEq = devSt.eqBands[0] ? structuredClone(devSt.eqBands[0]) : [];
+    devSt.sourceKinds.splice(idx, 1); devSt.sourceKinds.push(SRC_VA_SYNTH);
     devSt.presets.splice(idx, 1); devSt.presets.push(0);
-    devSt.macros.splice(idx, 1); devSt.macros.push(devSt.macros[0]);
-    devSt.eqBands.splice(idx, 1); devSt.eqBands.push(devSt.eqBands[0]);
+    devSt.macros.splice(idx, 1); devSt.macros.push(fallbackMacros);
+    devSt.eqBands.splice(idx, 1); devSt.eqBands.push(fallbackEq);
     devSt.comps.splice(idx, 1); devSt.comps.push({ thresh: -18, ratio: 3, knee: 6, attack: 8, release: 120, makeup: 1.5 });
     devSt.fxFlags.splice(idx, 1); devSt.fxFlags.push(7);
     devSt.driveAmt.splice(idx, 1); devSt.driveAmt.push(1.0);
@@ -340,8 +370,14 @@ function removeInteractiveTrack(idx) {
     deviceRack.setState(devSt, true);
   }
   selectedTrack = Math.min(selectedTrack, trackStates.length - 1);
+  if (!benchmarkMode) {
+    activeTracks = trackStates.length;
+    renderer.setTrackCount(trackStates.length);
+  }
+  syncTransportControlsToDom();
   buildMixerConsole();
   renderTrackHeaders();
+  syncBounceScopeOptions();
   syncAllStateToWorklet();
   commitHistory(`Remove ${removedName}`);
   setStatus(`Removed ${removedName}`);
@@ -352,6 +388,7 @@ function renderTrackHeaders() {
   if (!list) return;
   const rowH = renderer.getTrackRowHeightPx();
   list.style.transform = `translateY(${(-renderer.camY * renderer.zoomY).toFixed(1)}px)`;
+  const canRemove = trackStates.length > 1;
   list.innerHTML = trackStates.map((st, i) => `
     <div class="th-row ${i & 1 ? 'alt' : ''} ${i === selectedTrack ? 'selected' : ''}" data-th-idx="${i}" style="height:${rowH.toFixed(1)}px">
       <span class="th-badge ${st.type === 'audio' ? 'audio' : ''}">${st.type === 'audio' ? 'AUD' : 'MID'}</span>
@@ -360,7 +397,7 @@ function renderTrackHeaders() {
         <button class="mute-btn ${st.mute ? 'active' : ''}" data-th-m="${i}" title="Mute">M</button>
         <button class="solo-btn ${st.solo ? 'active' : ''}" data-th-s="${i}" title="Solo">S</button>
         <button data-th-add="${i}" title="New clip on CH ${i + 1}">+</button>
-        ${i >= 4 ? `<button data-th-rem="${i}" title="Remove track">×</button>` : ''}
+        ${canRemove ? `<button data-th-rem="${i}" title="Remove track">×</button>` : ''}
       </div>
     </div>
   `).join('');
@@ -509,11 +546,113 @@ function applyProjectSnapshot(snap, syncWorklet = true) {
       pianoRoll.refreshClipOptions();
       pianoRoll.draw(isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats);
     }
+    if (!benchmarkMode) {
+      activeTracks = trackStates.length;
+      renderer.setTrackCount(trackStates.length);
+      syncTransportControlsToDom();
+    }
     renderTrackHeaders();
+    syncBounceScopeOptions();
     if (syncWorklet) syncAllStateToWorklet();
   } finally {
     isApplyingSnapshot = false;
   }
+}
+
+function setBenchmarkMode(enabled) {
+  const next = !!enabled;
+  if (next === benchmarkMode) return;
+  const btnBench = $('btn-bench-mode');
+  const btnAudio = $('btn-audio');
+  if (next) {
+    preBenchSnapshot = captureProjectSnapshot();
+    benchmarkMode = true;
+    seqEnabled = false;
+    activeTracks = 64;
+    if (sabI32) {
+      pushCommand(sabI32, CMD_SET_SEQ_ENABLED, 0);
+      pushCommand(sabI32, CMD_SET_TRACKS, 64);
+      for (let t = 0; t < 64; t++) {
+        pushCommand8(sabI32, CMD_SET_TRACK_SOURCE, t, SRC_POLYBLEP);
+        pushCommand(sabI32, CMD_SET_TRACK_GAIN, t, 0.085);
+      }
+    }
+    const prims = (Number($('sl-prims')?.value) || 120) * 1000;
+    renderer.setBenchmarkMode(true, prims);
+    syncTransportControlsToDom();
+    if (btnBench) btnBench.classList.add('active');
+    if (btnAudio && !isPlaying) btnAudio.textContent = 'Play 64-Ch';
+    setStatus(`Benchmark Mode ON: 64-Ch PolyBLEP + ${Math.round(prims / 1000)}k GPU primitives`);
+  } else {
+    benchmarkMode = false;
+    renderer.setBenchmarkMode(false);
+    if (btnBench) btnBench.classList.remove('active');
+    if (preBenchSnapshot) {
+      applyProjectSnapshot(preBenchSnapshot, true);
+      preBenchSnapshot = null;
+    } else {
+      activeTracks = trackStates.length;
+      renderer.setTrackCount(trackStates.length);
+      syncTransportControlsToDom();
+      syncAllStateToWorklet();
+    }
+    if (btnAudio && !isPlaying) btnAudio.textContent = 'Play';
+    setStatus('Benchmark Mode OFF: DAW Arrangement restored');
+  }
+}
+
+function loadDemoSession() {
+  if (benchmarkMode) setBenchmarkMode(false);
+  const demoTracks = DEMO_TRACK_DEFS.map((d, i) => ({
+    ...makeTrackState(i, d.name, d.type),
+    gain: i === 3 ? 0.45 : 0.35,
+    pan: -0.3 + i * 0.2,
+    sendRev: 0.18,
+  }));
+  const baseDev = deviceRack ? deviceRack.getState() : null;
+  if (baseDev) {
+    baseDev.selectedTrack = 0;
+    for (let i = 0; i < DEMO_TRACK_DEFS.length; i++) {
+      baseDev.sourceKinds[i] = DEMO_TRACK_DEFS[i].defaultSrc;
+      baseDev.presets[i] = 0;
+    }
+  }
+  const demoSnap = {
+    version: 1,
+    name: 'Flodium Demo (Dm)',
+    transport: {
+      bpm: 124,
+      activeTracks: 4,
+      masterGain: 0.72,
+      dspFlags: FLAG_ALL,
+      loopEnabled: true,
+      loopEnd: 16,
+      metroEnabled: false,
+      autoEnabled: false,
+      seqEnabled: true,
+      punchEnabled: false,
+      punchInBeat,
+      punchOutBeat,
+    },
+    tracks: demoTracks,
+    buses: busStates.map((bs) => ({
+      idx: bs.idx,
+      name: bs.name,
+      outBus: BUS_MASTER,
+      gain: bs.idx === BUS_RETURN_PARALLEL ? 0.35 : 1.0,
+      mute: false,
+      latency: 0,
+    })),
+    devices: baseDev,
+    arrangement: {
+      selectedUid: 'm0',
+      clips: makeDemoClips(),
+    },
+  };
+  applyProjectSnapshot(demoSnap, true);
+  if (history) history.reset(captureProjectSnapshot(), 'Loaded Demo Session');
+  updateHistoryUi();
+  setStatus('Loaded Flodium Demo (Dm) — 4 tracks, 5 clips');
 }
 
 function updateHistoryUi() {
@@ -696,7 +835,7 @@ async function runBounceExport() {
     const lenBeats = Number($('sel-bounce-len').value) || 16;
     const fmt = $('sel-bounce-fmt').value || 'pcm24';
     const proj = captureProjectSnapshot();
-    const scopes = scopeSel === 'stems-all' ? ['stem:0', 'stem:1', 'stem:2', 'stem:3'] : [scopeSel];
+    const scopes = scopeSel === 'stems-all' ? trackStates.map((_, i) => `stem:${i}`) : [scopeSel];
 
     let lastRes = null;
     for (let si = 0; si < scopes.length; si++) {
@@ -1103,7 +1242,7 @@ function setupUiControls() {
         simBeats = telSnap[21] || 0;
       }
       pushCommand(sabI32, CMD_SET_PLAYING, isPlaying ? 1 : 0);
-      btnAudio.textContent = isPlaying ? 'Stop' : 'Play 64-Ch';
+      btnAudio.textContent = isPlaying ? 'Stop' : (benchmarkMode ? 'Play 64-Ch' : 'Play');
     } catch (err) {
       btnAudio.textContent = 'Audio Error';
       setStatus(`Audio error: ${err.message || err}`);
@@ -1125,16 +1264,6 @@ function setupUiControls() {
     seqEnabled = !seqEnabled;
     e.target.classList.toggle('active', seqEnabled);
     if (sabI32) pushCommand(sabI32, CMD_SET_SEQ_ENABLED, seqEnabled ? 1 : 0);
-    if (deviceRack) {
-      for (let t = 0; t < trackStates.length; t++) {
-        const nextSrc = seqEnabled
-          ? (INITIAL_TRACK_DEFS[t]?.defaultSrc ?? (trackStates[t].type === 'audio' ? SRC_AUDIO_CLIP : SRC_VA_SYNTH))
-          : SRC_POLYBLEP;
-        deviceRack.sourceKinds[t] = nextSrc;
-        deviceRack.syncTrackToWorklet(t);
-      }
-      deviceRack.render();
-    }
   });
 
   $('tog-rec').addEventListener('click', (e) => {
@@ -1283,10 +1412,16 @@ function setupUiControls() {
   bindFlag('tog-conv', FLAG_CONVOLVER);
   bindFlag('tog-lim', FLAG_LIMITER);
 
+  $('btn-bench-mode')?.addEventListener('click', () => {
+    setBenchmarkMode(!benchmarkMode);
+  });
+
   $('sl-prims').addEventListener('input', (e) => {
     const k = Number(e.target.value);
     $('lbl-prims').textContent = `${k}k`;
-    renderer.rebuildStaticScene(k * 1000);
+    if (renderer.benchmarkMode) {
+      renderer.rebuildStaticScene(k * 1000);
+    }
   });
 
   $('btn-opfs-save').addEventListener('click', () => {
@@ -1330,11 +1465,13 @@ function setupUiControls() {
   });
   $('btn-proj-reset').addEventListener('click', () => {
     if (!defaultSnapshot) return;
+    if (benchmarkMode) setBenchmarkMode(false);
     applyProjectSnapshot(defaultSnapshot, true);
-    if (history) history.reset(captureProjectSnapshot(), 'Reset Project');
+    if (history) history.reset(captureProjectSnapshot(), 'New Empty Session');
     updateHistoryUi();
-    setStatus('Reset to seeded Flodium Session');
+    setStatus('Created clean empty Flodium Session');
   });
+  $('btn-load-demo')?.addEventListener('click', () => loadDemoSession());
   $('btn-bounce-wav').addEventListener('click', () => runBounceExport());
   $('btn-export-midi').addEventListener('click', () => {
     const snap = captureProjectSnapshot();
@@ -1412,8 +1549,9 @@ function updateHud(now, avgFrameMs, fps) {
   const primsK = (renderer.totalPrimitivesDrawn / 1000).toFixed(1);
   $('val-fps').textContent = `${fps.toFixed(0)} FPS`;
   const tag = renderer.isSoftware ? `${renderer.backend} SW` : renderer.backend;
-  $('sub-gpu').textContent = `${tag} · ${avgFrameMs.toFixed(1)} ms · ${primsK}k prims`;
-  const gpuPass = renderer.totalPrimitivesDrawn >= 100000 && (renderer.isSoftware ? avgFrameMs < 500 : fps >= 55);
+  $('sub-gpu').textContent = `${tag} · ${avgFrameMs.toFixed(1)} ms · ${renderer.benchmarkMode ? `${primsK}k` : renderer.totalPrimitivesDrawn} prims`;
+  const perfOk = renderer.isSoftware ? avgFrameMs < 500 : fps >= 55;
+  const gpuPass = renderer.benchmarkMode ? (renderer.totalPrimitivesDrawn >= 100000 && perfOk) : perfOk;
   setBadge($('gate-gpu'), gpuPass ? `${tag} OK` : tag, gpuPass ? 'pass' : 'warn');
 
   const beats = isPlaying && audioInitialized ? (telSnap[21] || 0) : simBeats;
@@ -1614,6 +1752,7 @@ async function boot() {
   });
 
   renderTrackHeaders();
+  syncBounceScopeOptions();
   defaultSnapshot = captureProjectSnapshot();
   history = new HistoryManager(defaultSnapshot, 100);
   updateHistoryUi();
@@ -1628,6 +1767,7 @@ async function boot() {
 
   try {
     const backend = await renderer.init();
+    renderer.setTrackCount(trackStates.length);
     setBadge($('gate-gpu'), backend, 'pass');
   } catch (err) {
     setBadge($('gate-gpu'), 'NO GPU', 'fail');

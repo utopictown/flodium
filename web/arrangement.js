@@ -55,7 +55,7 @@ function cloneClip(c) {
   return { ...c };
 }
 
-function makeSeededClips() {
+export function makeDemoClips() {
   const bassNotes = [38, 38, 41, 43, 45, 43, 41, 40].map((pitch, i) => ({
     idx: i, pitch, vel: 0.85, startBeat: i * 2.0, durBeat: 1.5,
   }));
@@ -111,9 +111,9 @@ export class ArrangementController {
     this.renderer = renderer;
     this.hooks = hooks;
 
-    this.clips = makeSeededClips();
-    this.selectedUid = 'm0';
-    this.selectedUids = new Set(['m0']);
+    this.clips = [];
+    this.selectedUid = null;
+    this.selectedUids = new Set();
     this.clipboard = [];
     this.dragMode = null; // 'move' | 'resize' | 'trim_left' | null
     this.dragClip = null;
@@ -402,12 +402,25 @@ export class ArrangementController {
     }
     const newId = this.allocateEngineId('audio');
     if (newId < 0) return null;
+    let destTrack = 0;
+    if (this.hooks.getTrackInfo) {
+      const selIdx = this.hooks.getSelectedTrack ? this.hooks.getSelectedTrack() : 0;
+      const selInfo = this.hooks.getTrackInfo(selIdx);
+      if (selInfo && selInfo.type === 'audio') {
+        destTrack = selIdx;
+      } else {
+        for (let i = 0; i < 16; i++) {
+          const ti = this.hooks.getTrackInfo(i);
+          if (ti && ti.type === 'audio') { destTrack = i; break; }
+        }
+      }
+    }
     const clip = {
-      uid: `a${newId}`,
+      uid: this.allocateUid('a'),
       engineId: newId,
       kind: 'audio',
       name: label || `Audio Pool ${pid + 1}`,
-      track: 3,
+      track: destTrack,
       poolId: pid,
       startBeat: 0,
       lenBeats: 8,
