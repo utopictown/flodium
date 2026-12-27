@@ -13,6 +13,7 @@
 namespace flodium.dsp
 
 pub const MAX_TRACKS: u64 = 64u64
+pub const INST_TRACKS: u64 = 16u64
 pub const MAX_BUSES: u64 = 8u64
 pub const BUS_MASTER: u32 = 8u32
 pub const BLOCK_SIZE: u64 = 128u64
@@ -24,6 +25,12 @@ pub const FLAG_LIMITER: u32 = 8u32
 pub const FLAG_ALL: u32 = 15u32
 pub const FLAG_CONVOLVER: u32 = 16u32
 pub const FLAG_FULL_P2: u32 = 31u32
+
+pub const FX_EQ: u32 = 1u32
+pub const FX_COMP: u32 = 2u32
+pub const FX_FILTERS: u32 = 4u32
+pub const FX_DRIVE: u32 = 8u32
+pub const FX_DEFAULT: u32 = 7u32
 
 pub const SRC_POLYBLEP: u32 = 0u32
 pub const SRC_VA_SYNTH: u32 = 1u32
@@ -47,6 +54,8 @@ pub const TELEMETRY_FLOATS: u64 = 304u64
 
 pub struct TrackChannel {
     pub source_kind: u32
+    pub fx_flags: u32
+    pub drive_amt: f64
     pub phase_l: f64
     pub phase_r: f64
     pub freq_l: f64
@@ -54,6 +63,7 @@ pub struct TrackChannel {
     pub lfo_phase: f64
     pub lfo_inc: f64
     pub eq: StereoEq4
+    pub filters: StereoFilterChain
     pub comp: StereoCompressor
     pub gain_target: f64
     pub gain_smooth: f64
@@ -70,6 +80,9 @@ pub struct TrackChannel {
     pub send1_bus: u32
     pub send1_level: f64
     pub send1_pre_fader: bool
+    pub send2_bus: u32
+    pub send2_level: f64
+    pub send2_pre_fader: bool
     pub sidechain_src: u32
     pub device_latency: u64
     pub device_delay: StereoDelayLine
@@ -97,6 +110,8 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
 
     TrackChannel {
         source_kind: SRC_POLYBLEP
+        fx_flags: FX_DEFAULT
+        drive_amt: 1.0
         phase_l: std.f64.fract(idx.to_f64() * 0.137)
         phase_r: std.f64.fract(idx.to_f64() * 0.293)
         freq_l: base_hz
@@ -104,6 +119,7 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
         lfo_phase: std.f64.fract(idx.to_f64() * 0.19)
         lfo_inc: lfo_hz / sr
         eq: StereoEq4.default_channel(sr, idx)
+        filters: StereoFilterChain.empty()
         comp: StereoCompressor.new(sr, -18.0, 3.0, 6.0, 8.0, 120.0, 1.5)
         gain_target: 0.085
         gain_smooth: 0.085
@@ -117,9 +133,12 @@ pub fn TrackChannel.new(sr: f64, idx: u64) -> TrackChannel {
         send0_bus: flodium.daw.BUS_RETURN_REVERB
         send0_level: 0.18 + (idx % 5u64).to_f64() * 0.04
         send0_pre_fader: false
-        send1_bus: flodium.daw.BUS_RETURN_CONVOLVER
+        send1_bus: flodium.daw.BUS_RETURN_PARALLEL
         send1_level: 0.0
         send1_pre_fader: false
+        send2_bus: flodium.daw.BUS_RETURN_CONVOLVER
+        send2_level: 0.0
+        send2_pre_fader: false
         sidechain_src: flodium.daw.NO_SIDECHAIN
         device_latency: 0u64
         device_delay: StereoDelayLine.new()
@@ -144,7 +163,7 @@ pub fn TrackChannel.set_device_latency(mut tr: TrackChannel, samples: u64) {
     tr.device_delay.set_delay(clamped)
 }
 
-/// Renders one track's source + EQ + (sidechain or internal) Comp + device latency + PDC + Width/Polarity + Fader/Pan
+/// Renders one track's source + EQ + Insert Filters + Drive + (sidechain or internal) Comp + device latency + PDC + Width/Polarity + Fader/Pan
 /// into `scratch`, storing a pre-fader copy if any pre-fader send is active.
 @inline
 priv fn TrackChannel.process_from_scratch(
@@ -159,10 +178,11 @@ priv fn TrackChannel.process_from_scratch(
     mut pre_fader_buf: [simd<f64, 2>],
 ) requires sc_buf.len() == scratch.len() && pre_fader_buf.len() == scratch.len() {
     let frames = scratch.len()
-    let use_eq = (flags & FLAG_EQ) != 0u32
-    let use_comp = (flags & FLAG_COMP) != 0u32
+    let fx = tr.fx_flags
+    let use_eq = (flags & FLAG_EQ) != 0u32 && (fx & FX_EQ) != 0u32
+    let use_comp = (flags & FLAG_COMP) != 0u32 && (fx & FX_COMP) != 0u32
 
-    // Stage 1: Source generation (skipped when VA/FM/Sampler already filled `scratch`)
+    // Stage 1: Source generation (skipped when VA/FM/Sampler/AudioClip already filled `scratch`)
     if !synth_prefilled {
         if tr.impulse_mode {
             let z = std.simd.f64x2.splat(0.0)
@@ -208,6 +228,23 @@ priv fn TrackChannel.process_from_scratch(
         tr.eq.process_block(mut scratch)
     }
 
+    // Stage 2.5: Per-channel dynamic ZDF insert filters (0 overhead when empty)
+    if (fx & FX_FILTERS) != 0u32 && tr.filters.active_mask != 0u32 && !tr.impulse_mode {
+        tr.filters.process_block(mut scratch)
+    }
+
+    // Stage 2.6: Per-channel warm soft-clip drive
+    if (fx & FX_DRIVE) != 0u32 && tr.drive_amt > 1.01 && !tr.impulse_mode {
+        let drv = tr.drive_amt
+        let norm = 1.0 / soft_clip(drv)
+        for i in 0u64..frames {
+            let v = scratch[i]
+            let l = soft_clip(std.simd.f64x2.lane(v, 0u64) * drv) * norm
+            let r = soft_clip(std.simd.f64x2.lane(v, 1u64) * drv) * norm
+            scratch[i] = std.simd.f64x2.from_array([l, r])
+        }
+    }
+
     // Stage 3: Stereo Soft-Knee Compressor (with optional external stereo sidechain detector)
     if use_comp && !tr.impulse_mode {
         if use_external_sc {
@@ -224,7 +261,9 @@ priv fn TrackChannel.process_from_scratch(
     // Stage 5: Mid/Side stereo width & phase polarity inversion
     flodium.daw.apply_width_polarity(mut scratch, tr.width, tr.polarity_inv)
 
-    if (tr.send0_pre_fader && tr.send0_level > 1.0e-5) || (tr.send1_pre_fader && tr.send1_level > 1.0e-5) {
+    if (tr.send0_pre_fader && tr.send0_level > 1.0e-5)
+        || (tr.send1_pre_fader && tr.send1_level > 1.0e-5)
+        || (tr.send2_pre_fader && tr.send2_level > 1.0e-5) {
         for i in 0u64..frames {
             pre_fader_buf[i] = scratch[i]
         }
@@ -282,6 +321,7 @@ pub struct DawEngine {
     pub active_tracks: u64
     pub flags: u32
     pub audition_inst: u32
+    pub audition_track: u32
     pub master_gain_target: f64
     pub master_gain_smooth: f64
     pub smooth_coeff: f64
@@ -297,9 +337,9 @@ pub struct DawEngine {
     pub limiter: LookaheadLimiter
     pub meter: LufsMeter
     pub spectrum: SpectrumAnalyzer
-    pub va_synth: VaSynth
-    pub fm_synth: FmSynth
-    pub sampler: StereoSampler
+    pub va_synths: Vec<VaSynth>
+    pub fm_synths: Vec<FmSynth>
+    pub samplers: Vec<StereoSampler>
     pub seq_enabled: bool
     pub midi_seq: flodium.daw.MidiSequencer
     pub audio_clips: flodium.daw.AudioClipBank
@@ -316,6 +356,14 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
     for b in 0u64..MAX_BUSES {
         buses.push(flodium.daw.BusStrip.new(sr, b.to_u32(), BLOCK_SIZE))
     }
+    let va_synths = Vec.with_capacity<VaSynth>(INST_TRACKS)
+    let fm_synths = Vec.with_capacity<FmSynth>(INST_TRACKS)
+    let samplers = Vec.with_capacity<StereoSampler>(INST_TRACKS)
+    for _ in 0u64..INST_TRACKS {
+        va_synths.push(VaSynth.new(sr))
+        fm_synths.push(FmSynth.new(sr))
+        samplers.push(StereoSampler.new(sr))
+    }
     let zero2 = std.simd.f64x2.splat(0.0)
     let eng = DawEngine {
         sample_rate: sr
@@ -326,6 +374,7 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
         active_tracks: MAX_TRACKS
         flags: FLAG_ALL
         audition_inst: SRC_VA_SYNTH
+        audition_track: 0u32
         master_gain_target: 0.72
         master_gain_smooth: 0.72
         smooth_coeff: one_pole_coeff(5.0, sr)
@@ -341,9 +390,9 @@ pub fn DawEngine.new(sample_rate: f64) -> DawEngine {
         limiter: LookaheadLimiter.new(sr, -0.1, 80.0)
         meter: LufsMeter.new(sr)
         spectrum: SpectrumAnalyzer.new(sr)
-        va_synth: VaSynth.new(sr)
-        fm_synth: FmSynth.new(sr)
-        sampler: StereoSampler.new(sr)
+        va_synths
+        fm_synths
+        samplers
         seq_enabled: false
         midi_seq: flodium.daw.MidiSequencer.new()
         audio_clips: flodium.daw.AudioClipBank.new(sr)
@@ -397,6 +446,17 @@ pub fn DawEngine.rebuild_graph(mut e: DawEngine) -> bool {
     true
 }
 
+priv fn DawEngine.legacy_inst_track(e: DawEngine, inst_kind: u32) -> u64 {
+    for t in 0u64..INST_TRACKS {
+        if e.tracks[t].source_kind == inst_kind {
+            return t
+        }
+    }
+    if inst_kind == SRC_FM_SYNTH { 1u64 }
+    else if inst_kind == SRC_SAMPLER { 2u64 }
+    else { 0u64 }
+}
+
 pub fn DawEngine.set_active_tracks(mut e: DawEngine, count: u64) {
     e.active_tracks = if count > MAX_TRACKS { MAX_TRACKS } else { count }
 }
@@ -431,10 +491,39 @@ pub fn DawEngine.set_track_polarity(mut e: DawEngine, idx: u64, inv: bool) {
 
 pub fn DawEngine.set_track_source(mut e: DawEngine, idx: u64, kind: u32) {
     if idx < MAX_TRACKS {
+        if e.tracks[idx].source_kind != kind && idx < INST_TRACKS {
+            e.va_synths[idx].all_notes_off()
+            e.fm_synths[idx].all_notes_off()
+            e.samplers[idx].all_notes_off()
+        }
         e.tracks[idx].source_kind = kind
         if kind >= SRC_VA_SYNTH && kind <= SRC_SAMPLER {
             e.audition_inst = kind
+            if idx < INST_TRACKS {
+                e.audition_track = idx.to_u32()
+            }
         }
+    }
+}
+
+pub fn DawEngine.set_track_fx_flags(mut e: DawEngine, idx: u64, fx_flags: u32, drive: f64) {
+    if idx < MAX_TRACKS {
+        e.tracks[idx].fx_flags = fx_flags
+        e.tracks[idx].drive_amt = std.f64.clamp(drive, 1.0, 8.0)
+    }
+}
+
+pub fn DawEngine.set_track_filter(
+    mut e: DawEngine,
+    idx: u64,
+    slot: u32,
+    mode_u32: u32,
+    freq_hz: f64,
+    q: f64,
+    gain_db: f64,
+) {
+    if idx < MAX_TRACKS && slot < 4u32 {
+        e.tracks[idx].filters.set_slot(slot, svf_mode_from_u32(mode_u32), freq_hz, q, gain_db, e.sample_rate)
     }
 }
 
@@ -467,52 +556,147 @@ pub fn DawEngine.set_track_comp(
     }
 }
 
+pub fn DawEngine.track_note_on(mut e: DawEngine, track: u64, note: u32, velocity: f64) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    let sk = e.tracks[slot].source_kind
+    let inst = if sk >= SRC_VA_SYNTH && sk <= SRC_SAMPLER { sk } else { SRC_VA_SYNTH }
+    e.audition_track = slot.to_u32()
+    e.audition_inst = inst
+    if e.transport.playing && e.midi_seq.rec_enabled {
+        e.midi_seq.record_note_on(e.transport.current_beats(), note, velocity)
+    }
+    if inst == SRC_VA_SYNTH {
+        e.va_synths[slot].note_on(note, velocity)
+    } else if inst == SRC_FM_SYNTH {
+        e.fm_synths[slot].note_on(note, velocity)
+    } else {
+        e.samplers[slot].note_on(note, velocity)
+    }
+}
+
+pub fn DawEngine.track_note_off(mut e: DawEngine, track: u64, note: u32) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    if e.transport.playing && e.midi_seq.rec_enabled {
+        e.midi_seq.record_note_off(e.transport.current_beats(), note)
+    }
+    e.va_synths[slot].note_off(note)
+    e.fm_synths[slot].note_off(note)
+    e.samplers[slot].note_off(note)
+}
+
+pub fn DawEngine.track_inst_preset(mut e: DawEngine, track: u64, preset: u32) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    let sk = e.tracks[slot].source_kind
+    if sk == SRC_VA_SYNTH {
+        e.va_synths[slot].set_preset(preset)
+    } else if sk == SRC_FM_SYNTH {
+        e.fm_synths[slot].set_preset(preset)
+    } else if sk == SRC_SAMPLER {
+        e.samplers[slot].load_preset(preset)
+    }
+}
+
+pub fn DawEngine.track_inst_param(mut e: DawEngine, track: u64, param_id: u32, value: f64) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    let sk = e.tracks[slot].source_kind
+    if sk == SRC_VA_SYNTH {
+        e.va_synths[slot].set_param(param_id, value)
+    } else if sk == SRC_FM_SYNTH {
+        e.fm_synths[slot].set_param(param_id, value)
+    } else if sk == SRC_SAMPLER {
+        e.samplers[slot].set_param(param_id, value)
+    }
+}
+
+pub fn DawEngine.track_live_expr(mut e: DawEngine, track: u64, kind: u32, val: f64) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    let sk = e.tracks[slot].source_kind
+    let target = if sk >= SRC_VA_SYNTH && sk <= SRC_SAMPLER { sk } else { e.audition_inst }
+    if kind == 0u32 {
+        let m = std.f64.clamp(val, 0.0, 1.0)
+        if target == SRC_VA_SYNTH {
+            e.va_synths[slot].cutoff_hz = 220.0 + m * 5800.0
+        } else if target == SRC_FM_SYNTH {
+            e.fm_synths[slot].mod_index = 0.15 + m * 1.65
+        } else if target == SRC_SAMPLER {
+            e.samplers[slot].cutoff_hz = 400.0 + m * 14000.0
+        }
+    } else if kind == 1u32 {
+        let pb = std.f64.clamp(val, -12.0, 12.0)
+        if target == SRC_VA_SYNTH {
+            e.va_synths[slot].pitch_bend_semi = pb
+        } else if target == SRC_FM_SYNTH {
+            e.fm_synths[slot].pitch_bend_semi = pb
+        } else if target == SRC_SAMPLER {
+            e.samplers[slot].pitch_bend_semi = pb
+        }
+    }
+}
+
+pub fn DawEngine.track_load_sampler_pcm(
+    mut e: DawEngine,
+    track: u64,
+    root_note: u32,
+    loop_start: u64,
+    loop_end: u64,
+    pcm_l: [f32],
+    pcm_r: [f32],
+) {
+    let slot = if track < INST_TRACKS { track } else { 0u64 }
+    e.samplers[slot].load_pcm(root_note, loop_start, loop_end, pcm_l, pcm_r)
+}
+
 pub fn DawEngine.note_on(mut e: DawEngine, inst_kind: u32, note: u32, velocity: f64) {
     let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    let slot = e.legacy_inst_track(target)
     e.audition_inst = target
+    e.audition_track = slot.to_u32()
     if e.transport.playing && e.midi_seq.rec_enabled {
         e.midi_seq.record_note_on(e.transport.current_beats(), note, velocity)
     }
     if target == SRC_VA_SYNTH {
-        e.va_synth.note_on(note, velocity)
+        e.va_synths[slot].note_on(note, velocity)
     } else if target == SRC_FM_SYNTH {
-        e.fm_synth.note_on(note, velocity)
+        e.fm_synths[slot].note_on(note, velocity)
     } else if target == SRC_SAMPLER {
-        e.sampler.note_on(note, velocity)
+        e.samplers[slot].note_on(note, velocity)
     }
 }
 
 pub fn DawEngine.note_off(mut e: DawEngine, inst_kind: u32, note: u32) {
     let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    let slot = e.legacy_inst_track(target)
     if e.transport.playing && e.midi_seq.rec_enabled {
         e.midi_seq.record_note_off(e.transport.current_beats(), note)
     }
     if target == SRC_VA_SYNTH {
-        e.va_synth.note_off(note)
+        e.va_synths[slot].note_off(note)
     } else if target == SRC_FM_SYNTH {
-        e.fm_synth.note_off(note)
+        e.fm_synths[slot].note_off(note)
     } else if target == SRC_SAMPLER {
-        e.sampler.note_off(note)
+        e.samplers[slot].note_off(note)
     }
 }
 
 pub fn DawEngine.set_instrument_preset(mut e: DawEngine, inst_kind: u32, preset: u32) {
+    let slot = e.legacy_inst_track(inst_kind)
     if inst_kind == SRC_VA_SYNTH {
-        e.va_synth.set_preset(preset)
+        e.va_synths[slot].set_preset(preset)
     } else if inst_kind == SRC_FM_SYNTH {
-        e.fm_synth.set_preset(preset)
+        e.fm_synths[slot].set_preset(preset)
     } else if inst_kind == SRC_SAMPLER {
-        e.sampler.load_preset(preset)
+        e.samplers[slot].load_preset(preset)
     }
 }
 
 pub fn DawEngine.set_instrument_param(mut e: DawEngine, inst_kind: u32, param_id: u32, value: f64) {
+    let slot = e.legacy_inst_track(inst_kind)
     if inst_kind == SRC_VA_SYNTH {
-        e.va_synth.set_param(param_id, value)
+        e.va_synths[slot].set_param(param_id, value)
     } else if inst_kind == SRC_FM_SYNTH {
-        e.fm_synth.set_param(param_id, value)
+        e.fm_synths[slot].set_param(param_id, value)
     } else if inst_kind == SRC_SAMPLER {
-        e.sampler.set_param(param_id, value)
+        e.samplers[slot].set_param(param_id, value)
     }
 }
 
@@ -531,7 +715,8 @@ pub fn DawEngine.load_sampler_pcm(
     pcm_l: [f32],
     pcm_r: [f32],
 ) {
-    e.sampler.load_pcm(root_note, loop_start, loop_end, pcm_l, pcm_r)
+    let slot = e.legacy_inst_track(SRC_SAMPLER)
+    e.samplers[slot].load_pcm(root_note, loop_start, loop_end, pcm_l, pcm_r)
 }
 
 pub fn DawEngine.load_convolver_ir(mut e: DawEngine, ir_l: [f32], ir_r: [f32]) {
@@ -569,6 +754,14 @@ pub fn DawEngine.midi_clip_upsert(
     len_beats: f64,
 ) -> bool {
     e.midi_seq.upsert_clip(clip_id, track, inst_kind, start_beat, len_beats)
+}
+
+pub fn DawEngine.midi_clip_set_meta(mut e: DawEngine, clip_id: u32, offset_beats: f64, muted: bool) -> bool {
+    e.midi_seq.set_clip_meta(clip_id, offset_beats, muted)
+}
+
+pub fn DawEngine.midi_clip_delete(mut e: DawEngine, clip_id: u32) -> bool {
+    e.midi_seq.delete_clip(clip_id)
 }
 
 pub fn DawEngine.midi_clip_split(mut e: DawEngine, clip_id: u32, split_beat: f64) -> i32 {
@@ -674,6 +867,10 @@ pub fn DawEngine.audio_clip_upsert(
     )
 }
 
+pub fn DawEngine.audio_clip_delete(mut e: DawEngine, clip_id: u32) -> bool {
+    e.audio_clips.delete_clip(clip_id)
+}
+
 pub fn DawEngine.audio_clip_split(mut e: DawEngine, clip_id: u32, split_beat: f64, xfade_beats: f64) -> i32 {
     let spb_sec = 60.0 / std.f64.max(20.0, e.transport.bpm)
     e.audio_clips.split_clip(clip_id, split_beat, xfade_beats, spb_sec)
@@ -690,9 +887,11 @@ pub fn DawEngine.clear_clips(mut e: DawEngine) {
 
 pub fn DawEngine.reset_dsp(mut e: DawEngine) {
     e.transport.seek(0u64)
-    e.va_synth.all_notes_off()
-    e.fm_synth.all_notes_off()
-    e.sampler.all_notes_off()
+    for t in 0u64..INST_TRACKS {
+        e.va_synths[t].all_notes_off()
+        e.fm_synths[t].all_notes_off()
+        e.samplers[t].all_notes_off()
+    }
     e.dither.reset()
     e.meter.reset_block_peaks()
     e.limiter.last_true_peak = 0.0
@@ -712,23 +911,24 @@ pub fn DawEngine.reset_dsp(mut e: DawEngine) {
 
 pub fn DawEngine.set_live_expression(mut e: DawEngine, inst_kind: u32, kind: u32, val: f64) {
     let target = if inst_kind >= SRC_VA_SYNTH && inst_kind <= SRC_SAMPLER { inst_kind } else { e.audition_inst }
+    let slot = e.legacy_inst_track(target)
     if kind == 0u32 {
         let m = std.f64.clamp(val, 0.0, 1.0)
         if target == SRC_VA_SYNTH {
-            e.va_synth.cutoff_hz = 220.0 + m * 5800.0
+            e.va_synths[slot].cutoff_hz = 220.0 + m * 5800.0
         } else if target == SRC_FM_SYNTH {
-            e.fm_synth.mod_index = 0.15 + m * 1.65
+            e.fm_synths[slot].mod_index = 0.15 + m * 1.65
         } else if target == SRC_SAMPLER {
-            e.sampler.cutoff_hz = 400.0 + m * 14000.0
+            e.samplers[slot].cutoff_hz = 400.0 + m * 14000.0
         }
     } else if kind == 1u32 {
         let pb = std.f64.clamp(val, -12.0, 12.0)
         if target == SRC_VA_SYNTH {
-            e.va_synth.pitch_bend_semi = pb
+            e.va_synths[slot].pitch_bend_semi = pb
         } else if target == SRC_FM_SYNTH {
-            e.fm_synth.pitch_bend_semi = pb
+            e.fm_synths[slot].pitch_bend_semi = pb
         } else if target == SRC_SAMPLER {
-            e.sampler.pitch_bend_semi = pb
+            e.samplers[slot].pitch_bend_semi = pb
         }
     }
 }
@@ -771,6 +971,10 @@ pub fn DawEngine.set_track_send(mut e: DawEngine, idx: u64, slot: u32, target_bu
         e.tracks[idx].send1_bus = target_bus
         e.tracks[idx].send1_level = lv
         e.tracks[idx].send1_pre_fader = pre_fader
+    } else if slot == 2u32 {
+        e.tracks[idx].send2_bus = target_bus
+        e.tracks[idx].send2_level = lv
+        e.tracks[idx].send2_pre_fader = pre_fader
     } else {
         return false
     }
@@ -871,28 +1075,32 @@ priv fn DawEngine.render_span(
         let ev_n = e.midi_seq.collect_span(b0, b1)
         for ei in 0u64..ev_n {
             let ev = e.midi_seq.events[ei]
+            let tr_raw = ev.track_idx.to_u64()
+            let slot = if tr_raw < INST_TRACKS { tr_raw } else { 0u64 }
+            let sk_t = e.tracks[slot].source_kind
+            let inst = if sk_t >= SRC_VA_SYNTH && sk_t <= SRC_SAMPLER { sk_t } else { ev.inst_kind }
             if ev.kind == flodium.daw.EV_NOTE_ON {
-                if ev.inst_kind == SRC_VA_SYNTH { e.va_synth.note_on(ev.data0, ev.val) }
-                else if ev.inst_kind == SRC_FM_SYNTH { e.fm_synth.note_on(ev.data0, ev.val) }
-                else if ev.inst_kind == SRC_SAMPLER { e.sampler.note_on(ev.data0, ev.val) }
+                if inst == SRC_VA_SYNTH { e.va_synths[slot].note_on(ev.data0, ev.val) }
+                else if inst == SRC_FM_SYNTH { e.fm_synths[slot].note_on(ev.data0, ev.val) }
+                else if inst == SRC_SAMPLER { e.samplers[slot].note_on(ev.data0, ev.val) }
             } else if ev.kind == flodium.daw.EV_NOTE_OFF {
-                if ev.inst_kind == SRC_VA_SYNTH { e.va_synth.note_off(ev.data0) }
-                else if ev.inst_kind == SRC_FM_SYNTH { e.fm_synth.note_off(ev.data0) }
-                else if ev.inst_kind == SRC_SAMPLER { e.sampler.note_off(ev.data0) }
+                if inst == SRC_VA_SYNTH { e.va_synths[slot].note_off(ev.data0) }
+                else if inst == SRC_FM_SYNTH { e.fm_synths[slot].note_off(ev.data0) }
+                else if inst == SRC_SAMPLER { e.samplers[slot].note_off(ev.data0) }
             } else if ev.kind == flodium.daw.EV_CC_MOD {
                 let m = std.f64.clamp(ev.val, 0.0, 1.0)
-                if ev.inst_kind == SRC_VA_SYNTH {
-                    e.va_synth.cutoff_hz = 220.0 + m * 5800.0
-                } else if ev.inst_kind == SRC_FM_SYNTH {
-                    e.fm_synth.mod_index = 0.15 + m * 1.65
-                } else if ev.inst_kind == SRC_SAMPLER {
-                    e.sampler.cutoff_hz = 400.0 + m * 14000.0
+                if inst == SRC_VA_SYNTH {
+                    e.va_synths[slot].cutoff_hz = 220.0 + m * 5800.0
+                } else if inst == SRC_FM_SYNTH {
+                    e.fm_synths[slot].mod_index = 0.15 + m * 1.65
+                } else if inst == SRC_SAMPLER {
+                    e.samplers[slot].cutoff_hz = 400.0 + m * 14000.0
                 }
             } else if ev.kind == flodium.daw.EV_PITCH_BEND {
                 let pb = std.f64.clamp(ev.val, -12.0, 12.0)
-                if ev.inst_kind == SRC_VA_SYNTH { e.va_synth.pitch_bend_semi = pb }
-                else if ev.inst_kind == SRC_FM_SYNTH { e.fm_synth.pitch_bend_semi = pb }
-                else if ev.inst_kind == SRC_SAMPLER { e.sampler.pitch_bend_semi = pb }
+                if inst == SRC_VA_SYNTH { e.va_synths[slot].pitch_bend_semi = pb }
+                else if inst == SRC_FM_SYNTH { e.fm_synths[slot].pitch_bend_semi = pb }
+                else if inst == SRC_SAMPLER { e.samplers[slot].pitch_bend_semi = pb }
             }
         }
     }
@@ -923,10 +1131,6 @@ priv fn DawEngine.render_span(
     let inv_sr = e.inv_sr
     let sc = e.smooth_coeff
 
-    let va_rendered = false
-    let fm_rendered = false
-    let smp_rendered = false
-
     for t in 0u64..n_tracks {
         let muted = e.tracks[t].mute || (any_solo && !e.tracks[t].solo)
         if muted {
@@ -943,17 +1147,26 @@ priv fn DawEngine.render_span(
 
         let sk = e.tracks[t].source_kind
         let prefilled = false
-        if sk == SRC_VA_SYNTH && !va_rendered {
-            e.va_synth.process_block(mut e.track_buf[0u64..frames])
-            va_rendered = true
+        if sk == SRC_VA_SYNTH && t < INST_TRACKS {
+            if e.va_synths[t].has_active_voices() {
+                e.va_synths[t].process_block(mut e.track_buf[0u64..frames])
+            } else {
+                for i in 0u64..frames { e.track_buf[i] = zero2 }
+            }
             prefilled = true
-        } else if sk == SRC_FM_SYNTH && !fm_rendered {
-            e.fm_synth.process_block(mut e.track_buf[0u64..frames])
-            fm_rendered = true
+        } else if sk == SRC_FM_SYNTH && t < INST_TRACKS {
+            if e.fm_synths[t].has_active_voices() {
+                e.fm_synths[t].process_block(mut e.track_buf[0u64..frames])
+            } else {
+                for i in 0u64..frames { e.track_buf[i] = zero2 }
+            }
             prefilled = true
-        } else if sk == SRC_SAMPLER && !smp_rendered {
-            e.sampler.process_block(mut e.track_buf[0u64..frames])
-            smp_rendered = true
+        } else if sk == SRC_SAMPLER && t < INST_TRACKS {
+            if e.samplers[t].has_active_voices() {
+                e.samplers[t].process_block(mut e.track_buf[0u64..frames])
+            } else {
+                for i in 0u64..frames { e.track_buf[i] = zero2 }
+            }
             prefilled = true
         } else if sk == SRC_AUDIO_CLIP {
             e.audio_clips.render_track(t.to_u32(), start_sample, spb, mut e.track_buf[0u64..frames])
@@ -1016,6 +1229,20 @@ priv fn DawEngine.render_span(
                     accum_scaled(mut e.buses[b1].buf[0u64..frames], e.track_buf[0u64..frames], s1_lv)
                 }
                 bus_touched[b1] = true
+            }
+        }
+
+        let s2_lv = e.tracks[t].send2_level
+        if s2_lv > 1.0e-5 {
+            let s2_bus = e.tracks[t].send2_bus
+            if s2_bus < BUS_MASTER && (s2_bus != flodium.daw.BUS_RETURN_CONVOLVER || use_conv) {
+                let b2 = s2_bus.to_u64()
+                if e.tracks[t].send2_pre_fader {
+                    accum_scaled(mut e.buses[b2].buf[0u64..frames], e.pre_fader_buf[0u64..frames], s2_lv)
+                } else {
+                    accum_scaled(mut e.buses[b2].buf[0u64..frames], e.track_buf[0u64..frames], s2_lv)
+                }
+                bus_touched[b2] = true
             }
         }
     }
@@ -1102,7 +1329,19 @@ priv fn DawEngine.render_span(
     e.spectrum.push_block(e.mix_bus[0u64..frames])
 }
 
-/// Renders live instrument audition voices (VA, FM, Sampler) even when transport is stopped.
+priv fn DawEngine.any_audition_voice(e: DawEngine) -> bool {
+    for t in 0u64..INST_TRACKS {
+        if e.va_synths[t].has_active_voices()
+            || e.fm_synths[t].has_active_voices()
+            || e.samplers[t].has_active_voices() {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Renders live instrument audition voices across all 16 instrument tracks even when transport is stopped.
 priv fn DawEngine.render_audition(mut e: DawEngine, mut out_l: [f32], mut out_r: [f32])
 requires out_l.len() == out_r.len() && out_l.len() <= BLOCK_SIZE {
     let frames = out_l.len()
@@ -1111,26 +1350,51 @@ requires out_l.len() == out_r.len() && out_l.len() <= BLOCK_SIZE {
         e.mix_bus[i] = zero2
     }
 
-    if e.va_synth.has_active_voices() {
-        e.va_synth.process_block(mut e.track_buf[0u64..frames])
-        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
-    }
-    if e.fm_synth.has_active_voices() {
-        e.fm_synth.process_block(mut e.track_buf[0u64..frames])
-        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
-    }
-    if e.sampler.has_active_voices() {
-        e.sampler.process_block(mut e.track_buf[0u64..frames])
-        accum_direct(mut e.mix_bus[0u64..frames], e.track_buf[0u64..frames])
+    let flags = e.flags
+    for t in 0u64..INST_TRACKS {
+        let va_on = e.va_synths[t].has_active_voices()
+        let fm_on = e.fm_synths[t].has_active_voices()
+        let smp_on = e.samplers[t].has_active_voices()
+        if !va_on && !fm_on && !smp_on {
+            continue
+        }
+        for i in 0u64..frames { e.pre_fader_buf[i] = zero2 }
+        if va_on {
+            e.va_synths[t].process_block(mut e.track_buf[0u64..frames])
+            accum_direct(mut e.pre_fader_buf[0u64..frames], e.track_buf[0u64..frames])
+        }
+        if fm_on {
+            e.fm_synths[t].process_block(mut e.track_buf[0u64..frames])
+            accum_direct(mut e.pre_fader_buf[0u64..frames], e.track_buf[0u64..frames])
+        }
+        if smp_on {
+            e.samplers[t].process_block(mut e.track_buf[0u64..frames])
+            accum_direct(mut e.pre_fader_buf[0u64..frames], e.track_buf[0u64..frames])
+        }
+
+        let fx = e.tracks[t].fx_flags
+        if (flags & FLAG_EQ) != 0u32 && (fx & FX_EQ) != 0u32 {
+            e.tracks[t].eq.process_block(mut e.pre_fader_buf[0u64..frames])
+        }
+        if (fx & FX_FILTERS) != 0u32 && e.tracks[t].filters.active_mask != 0u32 {
+            e.tracks[t].filters.process_block(mut e.pre_fader_buf[0u64..frames])
+        }
+        if (fx & FX_DRIVE) != 0u32 && e.tracks[t].drive_amt > 1.01 {
+            let drv = e.tracks[t].drive_amt
+            let norm = 1.0 / soft_clip(drv)
+            for i in 0u64..frames {
+                let v = e.pre_fader_buf[i]
+                let l = soft_clip(std.simd.f64x2.lane(v, 0u64) * drv) * norm
+                let r = soft_clip(std.simd.f64x2.lane(v, 1u64) * drv) * norm
+                e.pre_fader_buf[i] = std.simd.f64x2.from_array([l, r])
+            }
+        }
+        if (flags & FLAG_COMP) != 0u32 && (fx & FX_COMP) != 0u32 {
+            e.tracks[t].comp.process_block(mut e.pre_fader_buf[0u64..frames])
+        }
+        accum_direct(mut e.mix_bus[0u64..frames], e.pre_fader_buf[0u64..frames])
     }
 
-    let flags = e.flags
-    if (flags & FLAG_EQ) != 0u32 {
-        e.tracks[0].eq.process_block(mut e.mix_bus[0u64..frames])
-    }
-    if (flags & FLAG_COMP) != 0u32 {
-        e.tracks[0].comp.process_block(mut e.mix_bus[0u64..frames])
-    }
     if (flags & FLAG_CONVOLVER) != 0u32 && frames == BLOCK_SIZE {
         for i in 0u64..frames { e.track_buf[i] = e.mix_bus[i] }
         e.convolver.process_block(mut e.track_buf[0u64..frames])
@@ -1163,10 +1427,7 @@ pub fn DawEngine.process_block(mut e: DawEngine, mut out_l: [f32], mut out_r: [f
     }
 
     if !e.transport.playing {
-        let live_audition = e.va_synth.has_active_voices()
-            || e.fm_synth.has_active_voices()
-            || e.sampler.has_active_voices()
-        if live_audition {
+        if e.any_audition_voice() {
             e.render_audition(mut out_l[0u64..frames], mut out_r[0u64..frames])
             return frames.to_u32()
         }

@@ -44,6 +44,10 @@ html, body {
   grid-template-rows: 48px 1fr 34px;
 }
 
+.app.dock-expanded {
+  grid-template-rows: 48px 1fr 56vh;
+}
+
 .topbar {
   display: flex;
   align-items: center;
@@ -181,10 +185,121 @@ select {
 
 .viewport-wrap {
   position: relative;
+  display: flex;
   width: 100%;
   height: 100%;
+  min-height: 0;
   overflow: hidden;
   background: var(--bg-void);
+}
+
+.track-headers {
+  width: 184px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+  z-index: 2;
+}
+
+.th-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-void);
+  flex-shrink: 0;
+}
+
+.th-top button {
+  flex: 1;
+  padding: 2px 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.th-scroll {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+}
+
+.th-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  will-change: transform;
+}
+
+.th-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-bottom: 1px solid var(--border);
+  background: #101617;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.th-row.alt {
+  background: #131A1C;
+}
+
+.th-row.selected {
+  background: var(--mint-dim);
+  border-left: 2px solid var(--mint-bright);
+  padding-left: 3px;
+}
+
+.th-badge {
+  font-size: 8px;
+  font-weight: 700;
+  padding: 1px 3px;
+  border-radius: 2px;
+  border: 1px solid var(--border-hi);
+  color: var(--mint-bright);
+  flex-shrink: 0;
+}
+
+.th-badge.audio {
+  color: var(--amber);
+  border-color: rgba(244, 193, 82, 0.45);
+}
+
+.th-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.th-btns {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.th-btns button {
+  padding: 1px 4px;
+  font-size: 9px;
+  font-family: var(--font-mono);
+  line-height: 1.2;
+}
+
+.timeline-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 #gpu-canvas {
@@ -882,6 +997,84 @@ button:disabled {
   text-overflow: ellipsis;
   max-width: 140px;
 }
+
+/* Phase-5 Ableton-Essential Device Chain Filters/FX & Inspector Controls */
+.filter-card {
+  width: 210px;
+  border-top-color: #64F2C9;
+}
+
+.filter-card.bypassed,
+.eq-card.bypassed,
+.comp-card.bypassed,
+.drive-card.bypassed {
+  opacity: 0.56;
+  border-top-color: var(--border-hi);
+}
+
+.drive-card {
+  width: 190px;
+  border-top-color: var(--coral);
+}
+
+.add-fx-card {
+  width: 176px;
+  border-top-color: var(--border-hi);
+  justify-content: center;
+  gap: 8px;
+}
+
+.dev-head-btns {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.btn-mini {
+  padding: 2px 5px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.2;
+}
+
+.btn-mini.danger:hover {
+  border-color: var(--coral);
+  color: var(--coral);
+}
+
+.insp-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.insp-actions button {
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.insp-actions button.active {
+  background: rgba(244, 193, 82, 0.18);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.pr-zoom-grp {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+
+.pr-zoom-grp button {
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
 
 
 

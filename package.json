@@ -5,6 +5,9 @@
   "type": "module",
   "description": "Flodium — Blood WASM SIMD128 Pro Web DAW",
   "scripts": {
-    "start": "node web/server.mjs"
+    "start": "node web/server.mjs",
+    "test:unit": "node --test tests/dsp_protocol.test.mjs",
+    "test:e2e": "python3 tests/e2e_browser.py",
+    "test": "node --test tests/dsp_protocol.test.mjs && python3 tests/e2e_browser.py"
   }
 }

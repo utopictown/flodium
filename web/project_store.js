@@ -241,6 +241,17 @@ export class ProjectStore {
     return null;
   }
 
+  async loadAllAudioPools(maxPools = 8) {
+    const out = new Map();
+    for (let pid = 0; pid < maxPools; pid++) {
+      const entry = await this.loadAudioPool(pid);
+      if (entry && entry.left && entry.left.length >= 4) {
+        out.set(pid, entry);
+      }
+    }
+    return out;
+  }
+
   getLoadedPoolsMap() {
     return this.memoryPools;
   }

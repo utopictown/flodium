@@ -70,7 +70,7 @@ function buildMidiTrackChunk(events) {
 export function encodeMidiFile(projectSnapshot) {
   const bpm = Math.max(20, Math.min(300, projectSnapshot?.transport?.bpm || 124));
   const usPerQuarter = Math.round(60_000_000 / bpm);
-  const midiClips = (projectSnapshot?.arrangement?.clips || []).filter((c) => c.kind === 'midi');
+  const midiClips = (projectSnapshot?.arrangement?.clips || []).filter((c) => c.kind === 'midi' && !c.muted);
 
   // Track 0: tempo + time signature + project name
   const title = String(projectSnapshot?.name || 'Flodium Project').slice(0, 32);
@@ -172,6 +172,9 @@ function hydrateEngine(ex, h, project, customPools, scope) {
     ex.flodium_engine_set_track_routing(h, st.idx >>> 0, (st.outBus ?? 8) >>> 0, sc, (st.latency || 0) >>> 0);
     ex.flodium_engine_set_track_send(h, st.idx >>> 0, 0, 4, st.sendRev ?? 0.0, 0);
     ex.flodium_engine_set_track_send(h, st.idx >>> 0, 1, 5, st.sendPar ?? 0.0, 0);
+    if (st.sendConv !== undefined) {
+      ex.flodium_engine_set_track_send(h, st.idx >>> 0, 2, 6, st.sendConv ?? 0.0, 0);
+    }
   }
 
   for (const bs of project.buses || []) {
@@ -184,11 +187,37 @@ function hydrateEngine(ex, h, project, customPools, scope) {
   if (dev) {
     const srcKinds = dev.sourceKinds || [];
     const presets = dev.presets || [];
+    const macrosAll = dev.macros || [];
+    const fxFlagsAll = dev.fxFlags || [];
+    const driveAll = dev.driveAmt || [];
+    const filtersAll = dev.filters || [];
+    const convSendsAll = dev.convSends || [];
+    const hasTrackInst = typeof ex.flodium_engine_track_inst_preset === 'function';
+    const hasTrackFx = typeof ex.flodium_engine_set_track_fx_flags === 'function';
+    const hasTrackFilter = typeof ex.flodium_engine_set_track_filter === 'function';
+
     for (let t = 0; t < srcKinds.length; t++) {
       const sk = srcKinds[t] | 0;
       ex.flodium_engine_set_track_source(h, t >>> 0, sk >>> 0);
       if (sk >= 1 && sk <= 3) {
-        ex.flodium_engine_set_instrument_preset(h, sk >>> 0, (presets[t] || 0) >>> 0);
+        if (hasTrackInst) {
+          ex.flodium_engine_track_inst_preset(h, t >>> 0, (presets[t] || 0) >>> 0);
+        } else {
+          ex.flodium_engine_set_instrument_preset(h, sk >>> 0, (presets[t] || 0) >>> 0);
+        }
+        const mMap = macrosAll[t];
+        const mVals = mMap && mMap[sk];
+        if (Array.isArray(mVals)) {
+          for (let id = 0; id < mVals.length; id++) {
+            if (typeof mVals[id] === 'number') {
+              if (hasTrackInst) {
+                ex.flodium_engine_track_inst_param(h, t >>> 0, id >>> 0, mVals[id]);
+              } else {
+                ex.flodium_engine_set_instrument_param(h, sk >>> 0, id >>> 0, mVals[id]);
+              }
+            }
+          }
+        }
       }
       const bands = dev.eqBands?.[t] || [];
       for (let b = 0; b < bands.length; b++) {
@@ -198,6 +227,22 @@ function hydrateEngine(ex, h, project, customPools, scope) {
       const c = dev.comps?.[t];
       if (c) {
         ex.flodium_engine_set_track_comp(h, t >>> 0, c.thresh, c.ratio, c.knee, c.attack, c.release, c.makeup);
+      }
+      if (hasTrackFx && fxFlagsAll[t] !== undefined) {
+        ex.flodium_engine_set_track_fx_flags(h, t >>> 0, fxFlagsAll[t] >>> 0, driveAll[t] ?? 1.0);
+      }
+      if (hasTrackFilter) {
+        for (let slot = 0; slot < 4; slot++) {
+          ex.flodium_engine_set_track_filter(h, t >>> 0, slot >>> 0, 0, 1000.0, 0.707, 0.0);
+        }
+        const fltList = filtersAll[t] || [];
+        for (const flt of fltList) {
+          const mode = flt.enabled === false ? 0 : (flt.mode >>> 0);
+          ex.flodium_engine_set_track_filter(h, t >>> 0, flt.slot >>> 0, mode, flt.freq, flt.q, flt.gain ?? 0);
+        }
+      }
+      if (typeof convSendsAll[t] === 'number' && convSendsAll[t] > 0) {
+        ex.flodium_engine_set_track_send(h, t >>> 0, 2, 6, convSendsAll[t], 0);
       }
     }
     ex.flodium_engine_set_convolver_preset(h, (dev.convPreset || 0) >>> 0, dev.convWet ?? 0.45);
@@ -227,6 +272,9 @@ function hydrateEngine(ex, h, project, customPools, scope) {
       ex.flodium_engine_midi_clip_upsert(
         h, c.engineId >>> 0, (c.track || 0) >>> 0, (c.instKind || 1) >>> 0, c.startBeat || 0, c.lenBeats || 4,
       );
+      if (typeof ex.flodium_engine_midi_clip_set_meta === 'function') {
+        ex.flodium_engine_midi_clip_set_meta(h, c.engineId >>> 0, c.offsetBeats || 0, c.muted ? 1 : 0);
+      }
       for (const n of c.notes || []) {
         ex.flodium_engine_midi_note_upsert(
           h, c.engineId >>> 0, (n.idx || 0) >>> 0, n.pitch >>> 0, n.vel ?? 0.8, n.startBeat || 0, n.durBeat || 0.25,
@@ -238,7 +286,7 @@ function hydrateEngine(ex, h, project, customPools, scope) {
         );
       }
     } else if (c.kind === 'audio') {
-      const curveWarp = ((c.fadeCurve ?? 1) & 3) | (c.warpEnabled ? 4 : 0);
+      const curveWarp = ((c.fadeCurve ?? 1) & 3) | (c.warpEnabled ? 4 : 0) | (c.muted ? 8 : 0);
       ex.flodium_engine_audio_clip_upsert(
         h, c.engineId >>> 0, (c.track ?? 3) >>> 0, (c.poolId || 0) >>> 0,
         c.startBeat || 0, c.lenBeats || 4, c.srcOffsetSec || 0,
@@ -372,6 +420,106 @@ export async function renderOfflineBounce({
     ex.blood_free(outROff, BLOCK_SIZE * 4);
     ex.blood_free(telOff, TELEMETRY_FLOATS * 4);
     ex.blood_free(pcmOff, pcmCap);
+  }
+}
+
+/**
+ * Renders 2+ audio clips on the same track into one stereo Float32Array pair (up to 48,000 frames)
+ * using an isolated Blood WASM engine instance so heterogeneous clips can merge cleanly.
+ */
+export async function consolidateAudioClipsPcm({ wasmBytes, clips, bpm = 124, customPools = null }) {
+  if (!clips || clips.length === 0) throw new Error('No audio clips to consolidate');
+  const minStart = Math.min(...clips.map((c) => c.startBeat));
+  const maxEnd = Math.max(...clips.map((c) => c.startBeat + c.lenBeats));
+  const totalBeats = Math.max(0.5, maxEnd - minStart);
+  const secPerBeat = 60.0 / Math.max(20, bpm);
+  const rawFrames = Math.ceil(totalBeats * secPerBeat * SAMPLE_RATE);
+  const maxOutFrames = Math.min(48000, Math.max(BLOCK_SIZE, rawFrames));
+  const totalBlocks = Math.ceil(maxOutFrames / BLOCK_SIZE);
+
+  const mod = await WebAssembly.compile(wasmBytes);
+  const instance = await WebAssembly.instantiate(mod, {});
+  const ex = instance.exports;
+  if (typeof ex.__wasm_call_ctors === 'function') ex.__wasm_call_ctors();
+
+  const outLOff = ex.blood_alloc(BLOCK_SIZE * 4, 16) >>> 0;
+  const outROff = ex.blood_alloc(BLOCK_SIZE * 4, 16) >>> 0;
+  const h = ex.flodium_engine_create(SAMPLE_RATE);
+
+  try {
+    ex.flodium_engine_clear_clips(h);
+    ex.flodium_engine_set_bpm(h, bpm);
+    ex.flodium_engine_set_loop(h, 0, 0.0, totalBeats + 8.0);
+    ex.flodium_engine_set_metronome(h, 0);
+    ex.flodium_engine_set_active_tracks(h, 1);
+    ex.flodium_engine_set_flags(h, 0);
+    ex.flodium_engine_set_master_gain(h, 1.0);
+    ex.flodium_engine_set_track_source(h, 0, 4); // SRC_AUDIO_CLIP
+    ex.flodium_engine_set_track_gain(h, 0, 1.0);
+    ex.flodium_engine_set_track_pan(h, 0, 0.0);
+    ex.flodium_engine_set_track_width(h, 0, 1.0);
+    ex.flodium_engine_set_track_send(h, 0, 0, 4, 0.0, 0);
+    ex.flodium_engine_set_track_send(h, 0, 1, 5, 0.0, 0);
+    ex.flodium_engine_set_track_send(h, 0, 2, 6, 0.0, 0);
+
+    if (customPools) {
+      const entries = customPools instanceof Map ? customPools.entries() : Object.entries(customPools);
+      for (const [poolIdRaw, pool] of entries) {
+        if (!pool || !pool.left || pool.left.length < 4) continue;
+        const len = Math.min(48000, pool.left.length);
+        const bytes = len * 4;
+        const pL = ex.blood_alloc(bytes, 16) >>> 0;
+        const pR = ex.blood_alloc(bytes, 16) >>> 0;
+        if (pL && pR) {
+          const rArr = pool.right && pool.right.length >= len ? pool.right : pool.left;
+          new Float32Array(ex.memory.buffer, pL, len).set(pool.left.subarray(0, len));
+          new Float32Array(ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
+          ex.flodium_engine_load_audio_pool(h, Number(poolIdRaw) >>> 0, pL, len, pR, len);
+        }
+        if (pL) ex.blood_free(pL, bytes);
+        if (pR) ex.blood_free(pR, bytes);
+      }
+    }
+
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      if (c.muted) continue;
+      const curveWarp = ((c.fadeCurve ?? 1) & 3) | (c.warpEnabled ? 4 : 0);
+      ex.flodium_engine_audio_clip_upsert(
+        h, i >>> 0, 0, (c.poolId || 0) >>> 0,
+        Math.max(0, c.startBeat - minStart), c.lenBeats, c.srcOffsetSec || 0,
+        c.fadeInBeats || 0, c.fadeOutBeats || 0, curveWarp >>> 0,
+        c.gain ?? 0.85, c.warpRatio ?? 1.0, c.pitchSemi ?? 0.0,
+      );
+    }
+
+    ex.flodium_engine_reset_dsp(h);
+    ex.flodium_engine_set_playing(h, 1);
+
+    const left = new Float32Array(maxOutFrames);
+    const right = new Float32Array(maxOutFrames);
+    let viewL = new Float32Array(ex.memory.buffer, outLOff, BLOCK_SIZE);
+    let viewR = new Float32Array(ex.memory.buffer, outROff, BLOCK_SIZE);
+
+    for (let blk = 0; blk < totalBlocks; blk++) {
+      ex.flodium_engine_process(h, outLOff, BLOCK_SIZE, outROff, BLOCK_SIZE);
+      if (viewL.buffer !== ex.memory.buffer) {
+        viewL = new Float32Array(ex.memory.buffer, outLOff, BLOCK_SIZE);
+        viewR = new Float32Array(ex.memory.buffer, outROff, BLOCK_SIZE);
+      }
+      const dstBase = blk * BLOCK_SIZE;
+      const count = Math.min(BLOCK_SIZE, maxOutFrames - dstBase);
+      for (let i = 0; i < count; i++) {
+        left[dstBase + i] = viewL[i];
+        right[dstBase + i] = viewR[i];
+      }
+    }
+
+    return { left, right, frames: maxOutFrames, startBeat: minStart, lenBeats: totalBeats };
+  } finally {
+    ex.flodium_engine_destroy(h);
+    ex.blood_free(outLOff, BLOCK_SIZE * 4);
+    ex.blood_free(outROff, BLOCK_SIZE * 4);
   }
 }
 

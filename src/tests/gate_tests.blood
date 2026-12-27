@@ -507,8 +507,8 @@ test "phase3 full engine arrangement playback zero-alloc budget" {
         }
     }
     assert energy > 1.0
-    assert eng.va_synth.has_active_voices()
-    assert eng.fm_synth.has_active_voices()
+    assert eng.va_synths[0].has_active_voices()
+    assert eng.fm_synths[1].has_active_voices()
 }
 
 // ── Phase-4 Mastering Dither, Reset/Clear, Live Expression & Offline Determinism Tests ──
@@ -577,24 +577,24 @@ test "phase4 clear_clips reset_dsp and live expression modulation" {
     eng.note_on(flodium.dsp.SRC_VA_SYNTH, 60u32, 0.9)
     eng.note_on(flodium.dsp.SRC_FM_SYNTH, 64u32, 0.9)
     eng.note_on(flodium.dsp.SRC_SAMPLER, 67u32, 0.9)
-    assert eng.va_synth.has_active_voices()
-    assert eng.fm_synth.has_active_voices()
-    assert eng.sampler.has_active_voices()
+    assert eng.va_synths[0].has_active_voices()
+    assert eng.fm_synths[1].has_active_voices()
+    assert eng.samplers[2].has_active_voices()
 
     eng.set_live_expression(flodium.dsp.SRC_VA_SYNTH, 0u32, 1.0)
-    assert std.f64.abs(eng.va_synth.cutoff_hz - 6020.0) < 1.0
+    assert std.f64.abs(eng.va_synths[0].cutoff_hz - 6020.0) < 1.0
     eng.set_live_expression(flodium.dsp.SRC_FM_SYNTH, 0u32, 0.5)
-    assert std.f64.abs(eng.fm_synth.mod_index - 0.975) < 0.01
+    assert std.f64.abs(eng.fm_synths[1].mod_index - 0.975) < 0.01
     eng.set_live_expression(flodium.dsp.SRC_SAMPLER, 1u32, 2.0)
-    assert std.f64.abs(eng.sampler.pitch_bend_semi - 2.0) < 1.0e-6
+    assert std.f64.abs(eng.samplers[2].pitch_bend_semi - 2.0) < 1.0e-6
 
     eng.transport.seek(9600u64)
     eng.reset_dsp()
     assert eng.transport.sample_pos == 0u64
-    assert !eng.va_synth.has_active_voices()
-    assert !eng.fm_synth.has_active_voices()
-    assert !eng.sampler.has_active_voices()
-    assert eng.sampler.pitch_bend_semi == 0.0
+    assert !eng.va_synths[0].has_active_voices()
+    assert !eng.fm_synths[1].has_active_voices()
+    assert !eng.samplers[2].has_active_voices()
+    assert eng.samplers[2].pitch_bend_semi == 0.0
 
     eng.clear_clips()
     assert !eng.midi_seq.clips[0].active
@@ -630,6 +630,120 @@ test "phase4 deterministic offline bounce invariance" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_filter_chain_hot(mut fc: flodium.dsp.StereoFilterChain, mut buf: [simd<f64, 2>]) {
+    fc.process_block(mut buf)
+}
+
+test "phase5 per-channel insert filters zero-alloc attenuation and bypass" {
+    let fc = flodium.dsp.StereoFilterChain.empty()
+    let sr = 48000.0
+    let buf = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+
+    // High-freq 8 kHz tone passed through 500 Hz LowPass must attenuate sharply
+    fc.set_slot(0u32, .LowPass, 500.0, 0.707, 0.0, sr)
+    let e_lp: f64 = 0.0
+    for blk in 0u64..12u64 {
+        for i in 0u64..128u64 {
+            let s = (blk * 128u64 + i).to_f64() / sr
+            buf[i] = std.simd.f64x2.splat(flodium.dsp.fast_sin_turns(8000.0 * s))
+        }
+        run_filter_chain_hot(mut fc, mut buf[0u64..128u64])
+        if blk >= 4u64 {
+            for i in 0u64..128u64 {
+                let v = std.simd.f64x2.lane(buf[i], 0u64)
+                e_lp += v * v
+            }
+        }
+    }
+    assert e_lp < 0.2
+
+    // Remove LowPass -> exact passthrough energy
+    fc.set_slot(0u32, .Bypass, 500.0, 0.707, 0.0, sr)
+    assert fc.active_mask == 0u32
+    let e_bypass: f64 = 0.0
+    for blk in 0u64..4u64 {
+        for i in 0u64..128u64 {
+            let s = (blk * 128u64 + i).to_f64() / sr
+            buf[i] = std.simd.f64x2.splat(flodium.dsp.fast_sin_turns(8000.0 * s))
+        }
+        run_filter_chain_hot(mut fc, mut buf[0u64..128u64])
+        for i in 0u64..128u64 {
+            let v = std.simd.f64x2.lane(buf[i], 0u64)
+            e_bypass += v * v
+        }
+    }
+    assert e_bypass > 200.0
+
+    // Notch at 1000 Hz removes 1 kHz sine while BandPass passes 1 kHz
+    fc.set_slot(1u32, .Notch, 1000.0, 2.0, 0.0, sr)
+    let e_notch: f64 = 0.0
+    for blk in 0u64..16u64 {
+        for i in 0u64..128u64 {
+            let s = (blk * 128u64 + i).to_f64() / sr
+            buf[i] = std.simd.f64x2.splat(flodium.dsp.fast_sin_turns(1000.0 * s))
+        }
+        run_filter_chain_hot(mut fc, mut buf[0u64..128u64])
+        if blk >= 8u64 {
+            for i in 0u64..128u64 {
+                let v = std.simd.f64x2.lane(buf[i], 0u64)
+                e_notch += v * v
+            }
+        }
+    }
+    assert e_notch < 0.2
+
+    fc.set_slot(1u32, .BandPass, 1000.0, 2.0, 0.0, sr)
+    let e_bp: f64 = 0.0
+    for blk in 0u64..16u64 {
+        for i in 0u64..128u64 {
+            let s = (blk * 128u64 + i).to_f64() / sr
+            buf[i] = std.simd.f64x2.splat(flodium.dsp.fast_sin_turns(1000.0 * s))
+        }
+        run_filter_chain_hot(mut fc, mut buf[0u64..128u64])
+        if blk >= 8u64 {
+            for i in 0u64..128u64 {
+                let v = std.simd.f64x2.lane(buf[i], 0u64)
+                e_bp += v * v
+            }
+        }
+    }
+    assert e_bp > 100.0
+}
+
+test "phase5 per-track independent instruments and clip meta mute delete" {
+    let eng = flodium.dsp.DawEngine.new(48000.0)
+    eng.set_track_source(0u64, flodium.dsp.SRC_VA_SYNTH)
+    eng.set_track_source(4u64, flodium.dsp.SRC_VA_SYNTH)
+    eng.track_inst_param(0u64, 0u32, 300.0)
+    eng.track_inst_param(4u64, 0u32, 9500.0)
+    assert std.f64.abs(eng.va_synths[0].cutoff_hz - 300.0) < 1.0
+    assert std.f64.abs(eng.va_synths[4].cutoff_hz - 9500.0) < 1.0
+
+    // Muted MIDI clip emits zero events; set_clip_meta preserves offset
+    assert eng.midi_clip_set_meta(0u32, 8.0, true)
+    assert eng.midi_seq.clips[0].muted
+    assert std.f64.abs(eng.midi_seq.clips[0].offset_beats - 8.0) < 1.0e-6
+    eng.midi_seq.clips[1].muted = true
+    eng.midi_seq.clips[2].muted = true
+    assert eng.midi_seq.collect_span(0.0, 16.0) == 0u64
+
+    assert eng.midi_clip_delete(0u32)
+    assert !eng.midi_seq.clips[0].active
+
+    // Audio clip mute via bit 3 (8u32) and delete
+    assert eng.audio_clip_upsert(5u32, 6u32, 0u32, 0.0, 4.0, 0.0, 0.0, 0.0, 13u32, 0.9, true, 1.0, 0.0)
+    assert eng.audio_clips.clips[5].muted
+    let buf = Vec.filled<simd<f64, 2>>(128u64, std.simd.f64x2.splat(0.0))
+    eng.audio_clips.render_track(6u32, 0u64, 24000.0, mut buf[0u64..128u64])
+    for i in 0u64..128u64 {
+        assert std.simd.f64x2.lane(buf[i], 0u64) == 0.0
+    }
+    assert eng.audio_clip_delete(5u32)
+    assert !eng.audio_clips.clips[5].active
+}
+
 
 
 

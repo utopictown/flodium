@@ -47,6 +47,16 @@ import {
   CMD_SET_LIVE_EXPR,
   CMD_CLEAR_CLIPS,
   CMD_RESET_DSP,
+  CMD_SET_TRACK_FX_FLAGS,
+  CMD_SET_TRACK_FILTER,
+  CMD_TRACK_NOTE_ON,
+  CMD_TRACK_NOTE_OFF,
+  CMD_TRACK_INST_PRESET,
+  CMD_TRACK_INST_PARAM,
+  CMD_TRACK_LIVE_EXPR,
+  CMD_MIDI_CLIP_SET_META,
+  CMD_MIDI_CLIP_DELETE,
+  CMD_AUDIO_CLIP_DELETE,
   FLAG_ALL,
   NO_SIDECHAIN,
   bitsToFloat,
@@ -107,7 +117,7 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
       if (msg.type === 'init') {
         this.initEngine(msg.wasmModule, msg.sab);
       } else if (msg.type === 'load_sampler_pcm' && this.ready) {
-        this.loadSamplerPcm(msg.rootNote || 60, msg.loopStart || 0, msg.loopEnd || 0, msg.left, msg.right);
+        this.loadSamplerPcm(msg.rootNote || 60, msg.loopStart || 0, msg.loopEnd || 0, msg.left, msg.right, msg.track);
       } else if (msg.type === 'load_convolver_ir' && this.ready) {
         this.loadConvolverIr(msg.left, msg.right);
       } else if (msg.type === 'load_audio_pool' && this.ready) {
@@ -146,7 +156,7 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
     }
   }
 
-  loadSamplerPcm(rootNote, loopStart, loopEnd, left, right) {
+  loadSamplerPcm(rootNote, loopStart, loopEnd, left, right, track = undefined) {
     if (!left || left.length === 0) return;
     const len = Math.min(48000, left.length);
     const bytes = len * 4;
@@ -160,7 +170,11 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
     const rArr = right && right.length >= len ? right : left;
     new Float32Array(this.ex.memory.buffer, pL, len).set(left.subarray(0, len));
     new Float32Array(this.ex.memory.buffer, pR, len).set(rArr.subarray(0, len));
-    this.ex.flodium_engine_load_sampler_pcm(this.handle, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+    if (track !== undefined && typeof this.ex.flodium_engine_track_load_sampler_pcm === 'function') {
+      this.ex.flodium_engine_track_load_sampler_pcm(this.handle, track >>> 0, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+    } else {
+      this.ex.flodium_engine_load_sampler_pcm(this.handle, rootNote >>> 0, loopStart >>> 0, loopEnd >>> 0, pL, len, pR, len);
+    }
     this.ex.blood_free(pL, bytes);
     this.ex.blood_free(pR, bytes);
     this.refreshViews();
@@ -351,7 +365,8 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
         const poolId = (a0 >>> 16) & 0xFF;
         const curve = (a0 >>> 24) & 3;
         const warp = (a0 >>> 26) & 1;
-        const curveWarp = curve | (warp << 2);
+        const muted = (a0 >>> 27) & 1;
+        const curveWarp = curve | (warp << 2) | (muted << 3);
         const fadeIn = (cmd[5] & 0xFFFF) / 1000.0;
         const fadeOut = ((cmd[5] >>> 16) & 0xFFFF) / 1000.0;
         const gain = (cmd[6] & 0xFFFF) / 1000.0;
@@ -369,6 +384,29 @@ class FlodiumWorkletProcessor extends AudioWorkletProcessor {
         ex.flodium_engine_clear_clips(h);
       } else if (type === CMD_RESET_DSP) {
         ex.flodium_engine_reset_dsp(h);
+      } else if (type === CMD_SET_TRACK_FX_FLAGS) {
+        ex.flodium_engine_set_track_fx_flags(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_SET_TRACK_FILTER) {
+        ex.flodium_engine_set_track_filter(
+          h, a0 >>> 0, i1 >>> 0, i2 >>> 0,
+          bitsToFloat(cmd[4]), bitsToFloat(cmd[5]), bitsToFloat(cmd[6]),
+        );
+      } else if (type === CMD_TRACK_NOTE_ON) {
+        ex.flodium_engine_track_note_on(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_TRACK_NOTE_OFF) {
+        ex.flodium_engine_track_note_off(h, a0 >>> 0, i1 >>> 0);
+      } else if (type === CMD_TRACK_INST_PRESET) {
+        ex.flodium_engine_track_inst_preset(h, a0 >>> 0, i1 >>> 0);
+      } else if (type === CMD_TRACK_INST_PARAM) {
+        ex.flodium_engine_track_inst_param(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_TRACK_LIVE_EXPR) {
+        ex.flodium_engine_track_live_expr(h, a0 >>> 0, i1 >>> 0, bitsToFloat(i2));
+      } else if (type === CMD_MIDI_CLIP_SET_META) {
+        ex.flodium_engine_midi_clip_set_meta(h, a0 >>> 0, bitsToFloat(i1), i2 >>> 0);
+      } else if (type === CMD_MIDI_CLIP_DELETE) {
+        ex.flodium_engine_midi_clip_delete(h, a0 >>> 0);
+      } else if (type === CMD_AUDIO_CLIP_DELETE) {
+        ex.flodium_engine_audio_clip_delete(h, a0 >>> 0);
       }
     }
   }

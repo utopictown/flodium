@@ -45,13 +45,14 @@ pub fn MidiCcPoint.empty() -> MidiCcPoint {
 @derive(Copy)
 pub struct MidiEvent {
     pub kind: u32
+    pub track_idx: u32
     pub inst_kind: u32
     pub data0: u32
     pub val: f64
 }
 
 pub fn MidiEvent.empty() -> MidiEvent {
-    MidiEvent { kind: 0u32, inst_kind: 0u32, data0: 0u32, val: 0.0 }
+    MidiEvent { kind: 0u32, track_idx: 0u32, inst_kind: 0u32, data0: 0u32, val: 0.0 }
 }
 
 /// Pure pitch-class membership test for built-in musical scales:
@@ -106,6 +107,7 @@ pub fn scale_snap(pitch: u32, root: u32, scale_id: u32) -> u32 {
 pub struct MidiClip {
     pub id: u32
     pub active: bool
+    pub muted: bool
     pub track_idx: u32
     pub inst_kind: u32
     pub start_beat: f64
@@ -119,6 +121,7 @@ pub fn MidiClip.empty(id: u32) -> MidiClip {
     MidiClip {
         id
         active: false
+        muted: false
         track_idx: 0u32
         inst_kind: 1u32
         start_beat: 0.0
@@ -263,6 +266,7 @@ pub fn MidiSequencer.clear_all(mut s: MidiSequencer) {
     s.rec_cursor = 0u64
     for ci in 0u64..MAX_MIDI_CLIPS {
         s.clips[ci].active = false
+        s.clips[ci].muted = false
         s.clips[ci].offset_beats = 0.0
         for ni in 0u64..MAX_NOTES_PER_CLIP {
             s.clips[ci].notes[ni].active = false
@@ -271,6 +275,33 @@ pub fn MidiSequencer.clear_all(mut s: MidiSequencer) {
             s.clips[ci].ccs[ki].active = false
         }
     }
+}
+
+pub fn MidiSequencer.set_clip_meta(mut s: MidiSequencer, clip_id: u32, offset_beats: f64, muted: bool) -> bool {
+    let id = clip_id.to_u64()
+    if id >= MAX_MIDI_CLIPS {
+        return false
+    }
+    s.clips[id].offset_beats = if offset_beats < 0.0 { 0.0 } else { offset_beats }
+    s.clips[id].muted = muted
+    true
+}
+
+pub fn MidiSequencer.delete_clip(mut s: MidiSequencer, clip_id: u32) -> bool {
+    let id = clip_id.to_u64()
+    if id >= MAX_MIDI_CLIPS {
+        return false
+    }
+    s.clips[id].active = false
+    s.clips[id].muted = false
+    s.clips[id].offset_beats = 0.0
+    for ni in 0u64..MAX_NOTES_PER_CLIP {
+        s.clips[id].notes[ni].active = false
+    }
+    for ki in 0u64..MAX_CC_PER_CLIP {
+        s.clips[id].ccs[ki].active = false
+    }
+    true
 }
 
 pub fn MidiSequencer.upsert_clip(
@@ -323,9 +354,11 @@ pub fn MidiSequencer.split_clip(mut s: MidiSequencer, clip_id: u32, split_beat: 
     let new_off = s.clips[id].offset_beats + left_len
     let track_idx = s.clips[id].track_idx
     let inst_kind = s.clips[id].inst_kind
+    let is_muted = s.clips[id].muted
 
     s.clips[id].len_beats = left_len
     s.clips[free_id].active = true
+    s.clips[free_id].muted = is_muted
     s.clips[free_id].track_idx = track_idx
     s.clips[free_id].inst_kind = inst_kind
     s.clips[free_id].start_beat = split_beat
@@ -379,10 +412,10 @@ pub fn MidiSequencer.record_note_off(mut s: MidiSequencer, beat: f64, pitch: u32
     }
 }
 
-priv fn MidiSequencer.push_ev(mut s: MidiSequencer, kind: u32, inst_kind: u32, data0: u32, val: f64) {
+priv fn MidiSequencer.push_ev(mut s: MidiSequencer, kind: u32, track_idx: u32, inst_kind: u32, data0: u32, val: f64) {
     let idx = s.event_count
     if idx < MAX_MIDI_EVENTS {
-        s.events[idx] = MidiEvent { kind, inst_kind, data0, val }
+        s.events[idx] = MidiEvent { kind, track_idx, inst_kind, data0, val }
         s.event_count = idx + 1u64
     }
 }
@@ -396,11 +429,12 @@ pub fn MidiSequencer.collect_span(mut s: MidiSequencer, b0: f64, b1: f64) -> u64
     }
     let eps = 1.0e-7
     for ci in 0u64..MAX_MIDI_CLIPS {
-        if !s.clips[ci].active { continue }
+        if !s.clips[ci].active || s.clips[ci].muted { continue }
         let c_start = s.clips[ci].start_beat
         let c_end = c_start + s.clips[ci].len_beats
         if c_end <= b0 || c_start >= b1 { continue }
 
+        let tr = s.clips[ci].track_idx
         let inst = s.clips[ci].inst_kind
         let off = s.clips[ci].offset_beats
 
@@ -410,10 +444,10 @@ pub fn MidiSequencer.collect_span(mut s: MidiSequencer, b0: f64, b1: f64) -> u64
             let on_b = c_start + (n.start_beat - off)
             let off_b = on_b + n.dur_beat
             if on_b >= c_start - eps && on_b < c_end - eps && on_b >= b0 - eps && on_b < b1 - eps {
-                s.push_ev(EV_NOTE_ON, inst, n.pitch, n.vel)
+                s.push_ev(EV_NOTE_ON, tr, inst, n.pitch, n.vel)
             }
             if off_b >= c_start - eps && off_b <= c_end + eps && off_b >= b0 - eps && off_b < b1 - eps {
-                s.push_ev(EV_NOTE_OFF, inst, n.pitch, 0.0)
+                s.push_ev(EV_NOTE_OFF, tr, inst, n.pitch, 0.0)
             }
         }
 
@@ -424,9 +458,9 @@ pub fn MidiSequencer.collect_span(mut s: MidiSequencer, b0: f64, b1: f64) -> u64
             let pb = c_start + (pt.beat - off)
             if pb >= c_start - eps && pb < c_end - eps && pb >= b0 - eps && pb < b1 - eps {
                 if pt.cc_kind == CC_MOD {
-                    s.push_ev(EV_CC_MOD, inst, 0u32, pt.value)
+                    s.push_ev(EV_CC_MOD, tr, inst, 0u32, pt.value)
                 } else if pt.cc_kind == CC_PITCH_BEND {
-                    s.push_ev(EV_PITCH_BEND, inst, 0u32, pt.value)
+                    s.push_ev(EV_PITCH_BEND, tr, inst, 0u32, pt.value)
                 }
             }
         }

@@ -2,16 +2,16 @@
 // Phase 2: Transport, Automation, 64-Track + 8-Bus DAG Mixer, Auto-PDC,
 //          VA/FM/Sampler Instruments, Live EQ4+FFT, Dynamics, and True-Stereo Convolver.
 
-export const SAB_BYTES = 32768;
+export const SAB_BYTES = 65536;
 
 // Cache-line aligned Int32 indices (each 64 bytes = 16 i32 slots)
 export const I32_CMD_HEAD = 0;   // byte 0   (written by UI, read by Worklet)
 export const I32_CMD_TAIL = 16;  // byte 64  (written by Worklet, read by UI)
 export const I32_TEL_SEQ = 32;   // byte 128 (odd = writer active, even = consistent snapshot)
 
-// Command ring: 256 slots * 8 i32s = 2048 i32s = 8192 bytes starting at i32 index 64 (byte 256)
-export const CMD_RING_CAP = 256;
-export const CMD_RING_MASK = 255;
+// Command ring: 1024 slots * 8 i32s = 8192 i32s = 32768 bytes starting at i32 index 64 (byte 256)
+export const CMD_RING_CAP = 1024;
+export const CMD_RING_MASK = 1023;
 export const CMD_SLOT_WORDS = 8;
 export const CMD_RING_I32_BASE = 64;
 
@@ -58,6 +58,17 @@ export const CMD_AUDIO_CLIP_SPLIT = 36;
 export const CMD_SET_LIVE_EXPR = 37;
 export const CMD_CLEAR_CLIPS = 38;
 export const CMD_RESET_DSP = 39;
+// Phase-5 Ableton-Essential Per-Track Commands
+export const CMD_SET_TRACK_FX_FLAGS = 40;
+export const CMD_SET_TRACK_FILTER = 41;
+export const CMD_TRACK_NOTE_ON = 42;
+export const CMD_TRACK_NOTE_OFF = 43;
+export const CMD_TRACK_INST_PRESET = 44;
+export const CMD_TRACK_INST_PARAM = 45;
+export const CMD_TRACK_LIVE_EXPR = 46;
+export const CMD_MIDI_CLIP_SET_META = 47;
+export const CMD_MIDI_CLIP_DELETE = 48;
+export const CMD_AUDIO_CLIP_DELETE = 49;
 
 export const FLAG_EQ = 1;
 export const FLAG_COMP = 2;
@@ -66,11 +77,20 @@ export const FLAG_LIMITER = 8;
 export const FLAG_ALL = 15;
 export const FLAG_CONVOLVER = 16;
 
+export const FX_EQ = 1;
+export const FX_COMP = 2;
+export const FX_FILTERS = 4;
+export const FX_DRIVE = 8;
+export const FX_DEFAULT = 7;
+
 export const SRC_POLYBLEP = 0;
 export const SRC_VA_SYNTH = 1;
 export const SRC_FM_SYNTH = 2;
 export const SRC_SAMPLER = 3;
 export const SRC_AUDIO_CLIP = 4;
+
+export const MAX_AUDIO_POOLS = 8;
+export const INST_TRACKS = 16;
 
 export const BUS_MASTER = 8;
 export const BUS_RETURN_REVERB = 4;
@@ -78,7 +98,7 @@ export const BUS_RETURN_PARALLEL = 5;
 export const BUS_RETURN_CONVOLVER = 6;
 export const NO_SIDECHAIN = 0xFFFFFFFF;
 
-// Telemetry f32 block starting at byte 9216 (f32 index 2304), total 832 floats:
+// Telemetry f32 block starting at byte 33792 (f32 index 8448), total 832 floats:
 // Header stats (32 floats):
 //   0: lastUs       1: avgUs         2: p99Us          3: maxUs
 //   4: budgetPct    5: xruns         6: blocks         7: wasmHeapBytes
@@ -91,7 +111,7 @@ export const NO_SIDECHAIN = 0xFFFFFFFF;
 // Bus telemetry (8 * 4 = 32 floats) starting at TEL_F32_BASE + 224
 // Stereo oscilloscope (256 L + 256 R = 512 floats) starting at TEL_F32_BASE + 256
 // 64-bin master FFT spectrum (64 floats dBFS) starting at TEL_F32_BASE + 768
-export const TEL_F32_BASE = 2304;
+export const TEL_F32_BASE = 8448;
 export const TEL_TRACKS_OFFSET = 32;
 export const TEL_BUSES_OFFSET = 224;
 export const TEL_SCOPE_L_OFFSET = 256;

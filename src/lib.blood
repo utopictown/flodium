@@ -394,7 +394,7 @@ pub fn flodium_engine_audio_clip_upsert(
         src_offset_sec.to_f64(),
         fade_in_beats.to_f64(),
         fade_out_beats.to_f64(),
-        curve_warp_bits & 3u32,
+        curve_warp_bits & 11u32,
         gain.to_f64(),
         (curve_warp_bits & 4u32) != 0u32,
         warp_ratio.to_f64(),
@@ -441,6 +441,109 @@ pub fn flodium_engine_set_live_expression(handle: u64, inst_kind: u32, kind: u32
     defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
     eng.set_live_expression(inst_kind, kind, val.to_f64())
     1u32
+}
+
+// ── Phase-5 Ableton-Essential Per-Track Instrument, Filter, FX & Clip Exports ──
+
+@export("flodium_engine_set_track_fx_flags")
+pub fn flodium_engine_set_track_fx_flags(handle: u64, track: u32, fx_flags: u32, drive: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_fx_flags(track.to_u64(), fx_flags, drive.to_f64())
+    1u32
+}
+
+@export("flodium_engine_set_track_filter")
+pub fn flodium_engine_set_track_filter(
+    handle: u64,
+    track: u32,
+    slot: u32,
+    mode_u32: u32,
+    freq_hz: f32,
+    q: f32,
+    gain_db: f32,
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.set_track_filter(track.to_u64(), slot, mode_u32, freq_hz.to_f64(), q.to_f64(), gain_db.to_f64())
+    1u32
+}
+
+@export("flodium_engine_track_note_on")
+pub fn flodium_engine_track_note_on(handle: u64, track: u32, note: u32, velocity: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_note_on(track.to_u64(), note, velocity.to_f64())
+    1u32
+}
+
+@export("flodium_engine_track_note_off")
+pub fn flodium_engine_track_note_off(handle: u64, track: u32, note: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_note_off(track.to_u64(), note)
+    1u32
+}
+
+@export("flodium_engine_track_inst_preset")
+pub fn flodium_engine_track_inst_preset(handle: u64, track: u32, preset: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_inst_preset(track.to_u64(), preset)
+    1u32
+}
+
+@export("flodium_engine_track_inst_param")
+pub fn flodium_engine_track_inst_param(handle: u64, track: u32, param_id: u32, value: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_inst_param(track.to_u64(), param_id, value.to_f64())
+    1u32
+}
+
+@export("flodium_engine_track_live_expr")
+pub fn flodium_engine_track_live_expr(handle: u64, track: u32, kind: u32, value: f32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_live_expr(track.to_u64(), kind, value.to_f64())
+    1u32
+}
+
+@export("flodium_engine_track_load_sampler_pcm")
+pub fn flodium_engine_track_load_sampler_pcm(
+    handle: u64,
+    track: u32,
+    root_note: u32,
+    loop_start: u32,
+    loop_end: u32,
+    pcm_l: [f32],
+    pcm_r: [f32],
+) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    eng.track_load_sampler_pcm(track.to_u64(), root_note, loop_start.to_u64(), loop_end.to_u64(), pcm_l, pcm_r)
+    1u32
+}
+
+@export("flodium_engine_midi_clip_set_meta")
+pub fn flodium_engine_midi_clip_set_meta(handle: u64, clip_id: u32, offset_beats: f32, muted: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_clip_set_meta(clip_id, offset_beats.to_f64(), muted != 0u32) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_midi_clip_delete")
+pub fn flodium_engine_midi_clip_delete(handle: u64, clip_id: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.midi_clip_delete(clip_id) { 1u32 } else { 0u32 }
+}
+
+@export("flodium_engine_audio_clip_delete")
+pub fn flodium_engine_audio_clip_delete(handle: u64, clip_id: u32) -> u32 {
+    let .Some(eng) = std.hot.try_box_take<dsp.DawEngine>(handle) else { return 0u32 }
+    defer { std.hot.box_put<dsp.DawEngine>(handle, move eng) }
+    if eng.audio_clip_delete(clip_id) { 1u32 } else { 0u32 }
 }
 
 @export("flodium_engine_quantize_pcm16")
@@ -541,6 +644,17 @@ pub fn root(flag: u32) -> u32 {
         let _ = flodium_engine_clear_clips(h)
         let _ = flodium_engine_reset_dsp(h)
         let _ = flodium_engine_set_live_expression(h, dsp.SRC_VA_SYNTH, 0u32, 0.5f32)
+        let _ = flodium_engine_set_track_fx_flags(h, 0u32, dsp.FX_DEFAULT, 1.0f32)
+        let _ = flodium_engine_set_track_filter(h, 0u32, 0u32, 0u32, 1000.0f32, 0.707f32, 0.0f32)
+        let _ = flodium_engine_track_note_on(h, 0u32, 60u32, 0.8f32)
+        let _ = flodium_engine_track_note_off(h, 0u32, 60u32)
+        let _ = flodium_engine_track_inst_preset(h, 0u32, 0u32)
+        let _ = flodium_engine_track_inst_param(h, 0u32, 0u32, 1200.0f32)
+        let _ = flodium_engine_track_live_expr(h, 0u32, 0u32, 0.5f32)
+        let _ = flodium_engine_track_load_sampler_pcm(h, 0u32, 60u32, 0u32, 0u32, tiny, tiny)
+        let _ = flodium_engine_midi_clip_set_meta(h, 0u32, 0.0f32, 0u32)
+        let _ = flodium_engine_midi_clip_delete(h, 0u32)
+        let _ = flodium_engine_audio_clip_delete(h, 0u32)
         let pcm_b: [u8; 48] = [0u8; 48]
         let _ = flodium_engine_quantize_pcm16(h, dsp.DITHER_SHAPED, tiny, tiny, mut pcm_b)
         let _ = flodium_engine_quantize_pcm24(h, dsp.DITHER_TPDF, tiny, tiny, mut pcm_b)

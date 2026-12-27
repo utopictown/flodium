@@ -14,6 +14,8 @@ pub enum SvfMode {
     Bell,
     HighShelf,
     LowPass,
+    BandPass,
+    Notch,
 }
 
 /// Single stereo 64-bit ZDF SVF section (L/R packed in `simd<f64, 2>`).
@@ -73,6 +75,16 @@ pub fn StereoZdfBand.set_params(mut s: StereoZdfBand, mode: SvfMode, freq_hz: f6
             m0 = 0.0
             m1 = 0.0
             m2 = 1.0
+        }
+        .BandPass => {
+            m0 = 0.0
+            m1 = k
+            m2 = 0.0
+        }
+        .Notch => {
+            m0 = 1.0
+            m1 = -k
+            m2 = 0.0
         }
         .Bell => {
             k = 1.0 / (qc * amp)
@@ -212,6 +224,8 @@ pub fn svf_mode_from_u32(m: u32) -> SvfMode {
     else if m == 3u32 { .Bell }
     else if m == 4u32 { .HighShelf }
     else if m == 5u32 { .LowPass }
+    else if m == 6u32 { .BandPass }
+    else if m == 7u32 { .Notch }
     else { .Bypass }
 }
 
@@ -221,4 +235,69 @@ pub fn StereoEq4.set_band(mut eq: StereoEq4, band: u32, mode: SvfMode, freq_hz: 
     else if band == 2u32 { eq.b2.set_params(mode, freq_hz, q, gain_db, sr) }
     else if band == 3u32 { eq.b3.set_params(mode, freq_hz, q, gain_db, sr) }
 }
+
+/// 4-slot dynamic per-channel ZDF insert filter chain (0 alloc, 0 cost when `active_mask == 0`).
+pub struct StereoFilterChain {
+    pub f0: StereoZdfBand
+    pub f1: StereoZdfBand
+    pub f2: StereoZdfBand
+    pub f3: StereoZdfBand
+    pub active_mask: u32
+}
+
+pub fn StereoFilterChain.empty() -> StereoFilterChain {
+    StereoFilterChain {
+        f0: StereoZdfBand.bypass()
+        f1: StereoZdfBand.bypass()
+        f2: StereoZdfBand.bypass()
+        f3: StereoZdfBand.bypass()
+        active_mask: 0u32
+    }
+}
+
+pub fn StereoFilterChain.set_slot(
+    mut c: StereoFilterChain,
+    slot: u32,
+    mode: SvfMode,
+    freq_hz: f64,
+    q: f64,
+    gain_db: f64,
+    sr: f64,
+) {
+    if slot >= 4u32 {
+        return
+    }
+    let bit = 1u32 << slot
+    if mode == .Bypass {
+        c.active_mask = c.active_mask & (0xFFFF_FFFFu32 ^ bit)
+    } else {
+        c.active_mask = c.active_mask | bit
+    }
+    if slot == 0u32 {
+        c.f0.set_params(mode, freq_hz, q, gain_db, sr)
+        if mode == .Bypass { c.f0.reset() }
+    } else if slot == 1u32 {
+        c.f1.set_params(mode, freq_hz, q, gain_db, sr)
+        if mode == .Bypass { c.f1.reset() }
+    } else if slot == 2u32 {
+        c.f2.set_params(mode, freq_hz, q, gain_db, sr)
+        if mode == .Bypass { c.f2.reset() }
+    } else {
+        c.f3.set_params(mode, freq_hz, q, gain_db, sr)
+        if mode == .Bypass { c.f3.reset() }
+    }
+}
+
+@inline
+pub fn StereoFilterChain.process_block(mut c: StereoFilterChain, mut buf: [simd<f64, 2>]) {
+    let m = c.active_mask
+    if m == 0u32 {
+        return
+    }
+    if (m & 1u32) != 0u32 { c.f0.process_block(mut buf) }
+    if (m & 2u32) != 0u32 { c.f1.process_block(mut buf) }
+    if (m & 4u32) != 0u32 { c.f2.process_block(mut buf) }
+    if (m & 8u32) != 0u32 { c.f3.process_block(mut buf) }
+}
+
 

@@ -267,7 +267,7 @@ export class FlodiumGpuRenderer {
     this.camX = 0;
     this.camY = 0;
     this.zoomX = 0.72;
-    this.zoomY = 1.0;
+    this.zoomY = 1.45;
 
     // Pre-allocated CPU staging arrays (zero per-frame alloc)
     this.staticData = new Float32Array(MAX_STATIC_INSTANCES * FLOATS_PER_INST);
@@ -278,8 +278,10 @@ export class FlodiumGpuRenderer {
 
     this.targetPrimitives = 120000;
     this.totalPrimitivesDrawn = 0;
+    this.dirty = true;
     this.overlayClips = [];
     this.selectedClipId = null;
+    this.selectedClipIds = new Set();
     this.punchState = { loopEnabled: true, loopStart: 0, loopEnd: 16, punchEnabled: false, punchIn: 4, punchOut: 12, recEnabled: false };
 
     // WebGPU handles
@@ -304,10 +306,25 @@ export class FlodiumGpuRenderer {
     this.glLoc = null;
   }
 
-  setOverlayClips(clips, selectedClipId, punchState) {
+  setOverlayClips(clips, selectedClipIds, punchState) {
     this.overlayClips = clips || [];
-    this.selectedClipId = selectedClipId;
+    if (selectedClipIds instanceof Set) {
+      this.selectedClipIds = selectedClipIds;
+      this.selectedClipId = selectedClipIds.values().next().value || null;
+    } else {
+      this.selectedClipId = selectedClipIds || null;
+      this.selectedClipIds = selectedClipIds ? new Set([selectedClipIds]) : new Set();
+    }
     if (punchState) this.punchState = punchState;
+    this.dirty = true;
+  }
+
+  getTrackRowHeightPx() {
+    return TRACK_H * this.zoomY;
+  }
+
+  getTrackAtScreenY(sy) {
+    return Math.floor((sy / this.zoomY + this.camY) / TRACK_H);
   }
 
   beatToWorldX(beat) {
@@ -521,6 +538,7 @@ export class FlodiumGpuRenderer {
       this.canvas.width = pw;
       this.canvas.height = ph;
     }
+    this.dirty = true;
   }
 
   /**
@@ -608,6 +626,7 @@ export class FlodiumGpuRenderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.glStaticBuf);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.staticData.subarray(0, n * FLOATS_PER_INST));
     }
+    this.dirty = true;
   }
 
   /** Renders one frame at up to 120fps with live Blood WASM SAB telemetry overlay. */
@@ -639,9 +658,9 @@ export class FlodiumGpuRenderer {
       }
     }
 
-    // 0.5 Interactive Arrangement Clips (Tracks 0..3 + split clips)
+    // 0.5 Interactive Arrangement Clips (Tracks 0..15 + split/duplicated/merged clips)
     const clips = this.overlayClips;
-    const selId = this.selectedClipId;
+    const selIds = this.selectedClipIds || new Set();
     for (let i = 0; i < clips.length && n + 20 < MAX_DYNAMIC_INSTANCES; i++) {
       const c = clips[i];
       const r = this.getClipScreenRect(c);
@@ -651,11 +670,16 @@ export class FlodiumGpuRenderer {
       const cw = cx1 - cx0;
       if (cw <= 1) continue;
       const isMidi = c.kind === 'midi';
-      const isSel = c.uid === selId;
-      const bodyCol = isMidi ? [0.10, 0.26, 0.23] : [0.11, 0.22, 0.24];
-      const hdrCol = isMidi ? C_MINT : (c.warpEnabled ? C_AMBER : C_MINT_DEEP);
-      n = writeInst(d, n, cx0, r.y, cw, r.h, bodyCol, isSel ? 0.94 : 0.84, 2);
-      n = writeInst(d, n, cx0, r.y, cw, 3.0, hdrCol, 0.95, 1);
+      const isSel = selIds.has(c.uid);
+      const isMuted = !!c.muted;
+      const bodyCol = isMuted
+        ? [0.09, 0.12, 0.13]
+        : (isMidi ? [0.10, 0.26, 0.23] : [0.11, 0.22, 0.24]);
+      const hdrCol = isMuted
+        ? C_BORDER
+        : (isMidi ? C_MINT : (c.warpEnabled ? C_AMBER : C_MINT_DEEP));
+      n = writeInst(d, n, cx0, r.y, cw, r.h, bodyCol, isMuted ? 0.55 : (isSel ? 0.94 : 0.84), 2);
+      n = writeInst(d, n, cx0, r.y, cw, 3.0, hdrCol, isMuted ? 0.55 : 0.95, 1);
 
       // Audio clip fade-in/fade-out slope markers
       if (!isMidi) {
@@ -664,13 +688,13 @@ export class FlodiumGpuRenderer {
         if (fiW > 2) {
           for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
             const frac = (s + 1) / 3;
-            n = writeInst(d, n, r.x + fiW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, fiW / 3), r.h * frac, C_MINT_BRIGHT, 0.22, 0);
+            n = writeInst(d, n, r.x + fiW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, fiW / 3), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
           }
         }
         if (foW > 2) {
           for (let s = 0; s < 3 && n < MAX_DYNAMIC_INSTANCES; s++) {
             const frac = (3 - s) / 3;
-            n = writeInst(d, n, r.x + r.w - foW + foW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, foW / 3), r.h * frac, C_MINT_BRIGHT, 0.22, 0);
+            n = writeInst(d, n, r.x + r.w - foW + foW * (s / 3), r.y + r.h * (1 - frac), Math.max(1.5, foW / 3), r.h * frac, C_MINT_BRIGHT, isMuted ? 0.08 : 0.22, 0);
           }
         }
       } else if (c.notes && c.notes.length > 0 && cw > 14) {
@@ -685,16 +709,17 @@ export class FlodiumGpuRenderer {
           if (nx + nw < cx0 || nx > cx1) continue;
           const pyNorm = 1 - Math.max(0, Math.min(1, (nt.pitch - 36) / 48));
           const ny = r.y + 4 + pyNorm * Math.max(2, r.h - 7);
-          n = writeInst(d, n, Math.max(cx0, nx), ny, nw, 2.0, C_MINT_BRIGHT, 0.85, 0);
+          n = writeInst(d, n, Math.max(cx0, nx), ny, nw, 2.0, isMuted ? C_BORDER : C_MINT_BRIGHT, isMuted ? 0.45 : 0.85, 0);
         }
       }
 
       // Highlight selected clip outline & right-edge resize grip
       if (isSel) {
-        n = writeInst(d, n, cx0, r.y, cw, 1.5, C_MINT_BRIGHT, 0.99, 0);
-        n = writeInst(d, n, cx0, r.y + r.h - 1.5, cw, 1.5, C_MINT_BRIGHT, 0.99, 0);
-        n = writeInst(d, n, cx0, r.y, 1.5, r.h, C_MINT_BRIGHT, 0.99, 0);
-        n = writeInst(d, n, cx1 - 2.5, r.y, 2.5, r.h, C_MINT_BRIGHT, 0.99, 0);
+        const edgeCol = isMuted ? C_AMBER : C_MINT_BRIGHT;
+        n = writeInst(d, n, cx0, r.y, cw, 1.5, edgeCol, 0.99, 0);
+        n = writeInst(d, n, cx0, r.y + r.h - 1.5, cw, 1.5, edgeCol, 0.99, 0);
+        n = writeInst(d, n, cx0, r.y, 1.5, r.h, edgeCol, 0.99, 0);
+        n = writeInst(d, n, cx1 - 2.5, r.y, 2.5, r.h, edgeCol, 0.99, 0);
       }
     }
 
@@ -805,6 +830,7 @@ export class FlodiumGpuRenderer {
     } else if (this.backend === 'WebGL2') {
       this.renderWebGL2(W, H, clipRight);
     }
+    this.dirty = false;
   }
 
   renderWebGPU(W, H, clipRight) {

@@ -3,7 +3,7 @@
 /// Strictly zero heap allocations after `AudioClipBank.new()`.
 namespace flodium.daw
 
-pub const MAX_AUDIO_POOLS: u64 = 4u64
+pub const MAX_AUDIO_POOLS: u64 = 8u64
 pub const AUDIO_POOL_FRAMES: u64 = 48000u64
 pub const MAX_AUDIO_CLIPS: u64 = 32u64
 pub const WARP_GRAIN_LEN: f64 = 1024.0
@@ -91,6 +91,7 @@ priv fn read_pool_hermite(pool: AudioPool, pos: f64) -> simd<f64, 2> {
 
 pub struct AudioClip {
     pub active: bool
+    pub muted: bool
     pub id: u32
     pub track_idx: u32
     pub pool_id: u32
@@ -109,6 +110,7 @@ pub struct AudioClip {
 pub fn AudioClip.empty(id: u32) -> AudioClip {
     AudioClip {
         active: false
+        muted: false
         id
         track_idx: 3u32
         pool_id: 0u32
@@ -221,7 +223,9 @@ pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
     let pools = Vec.with_capacity<AudioPool>(MAX_AUDIO_POOLS)
     for p in 0u64..MAX_AUDIO_POOLS {
         let pool = AudioPool.empty()
-        seed_studio_pool(mut pool, p, sr)
+        if p < 4u64 {
+            seed_studio_pool(mut pool, p, sr)
+        }
         pools.push(pool)
     }
     let clips = Vec.with_capacity<AudioClip>(MAX_AUDIO_CLIPS)
@@ -233,6 +237,7 @@ pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
     // Seed 2 default audio clips on Track 3: Drum Groove (0..8) and Mint Pad Texture (8..16)
     bank.clips[0] = AudioClip {
         active: true
+        muted: false
         id: 0u32
         track_idx: 3u32
         pool_id: 0u32
@@ -249,6 +254,7 @@ pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
     }
     bank.clips[1] = AudioClip {
         active: true
+        muted: false
         id: 1u32
         track_idx: 3u32
         pool_id: 2u32
@@ -269,7 +275,18 @@ pub fn AudioClipBank.new(sample_rate: f64) -> AudioClipBank {
 pub fn AudioClipBank.clear_all(mut bank: AudioClipBank) {
     for ci in 0u64..MAX_AUDIO_CLIPS {
         bank.clips[ci].active = false
+        bank.clips[ci].muted = false
     }
+}
+
+pub fn AudioClipBank.delete_clip(mut bank: AudioClipBank, clip_id: u32) -> bool {
+    let cid = clip_id.to_u64()
+    if cid >= MAX_AUDIO_CLIPS {
+        return false
+    }
+    bank.clips[cid].active = false
+    bank.clips[cid].muted = false
+    true
 }
 
 pub fn AudioClipBank.load_pool_pcm(mut bank: AudioClipBank, pool_id: u32, src_l: [f32], src_r: [f32]) -> bool {
@@ -313,6 +330,7 @@ pub fn AudioClipBank.upsert_clip(
     let pid = if pool_id.to_u64() >= MAX_AUDIO_POOLS { 0u32 } else { pool_id }
     bank.clips[cid] = AudioClip {
         active: len_beats > 0.05
+        muted: (fade_curve_u32 & 8u32) != 0u32
         id: clip_id
         track_idx
         pool_id: pid
@@ -321,7 +339,7 @@ pub fn AudioClipBank.upsert_clip(
         source_offset_sec: if source_offset_sec < 0.0 { 0.0 } else { source_offset_sec }
         fade_in_beats: std.f64.clamp(fade_in_beats, 0.0, 8.0)
         fade_out_beats: std.f64.clamp(fade_out_beats, 0.0, 8.0)
-        fade_curve: fade_curve_from_u32(fade_curve_u32)
+        fade_curve: fade_curve_from_u32(fade_curve_u32 & 3u32)
         gain: std.f64.clamp(gain, 0.0, 2.0)
         warp_enabled
         warp_ratio: std.f64.clamp(warp_ratio, 0.5, 2.0)
@@ -376,6 +394,7 @@ pub fn AudioClipBank.split_clip(
     let warp_en = bank.clips[cid].warp_enabled
     let warp_r = bank.clips[cid].warp_ratio
     let pitch = bank.clips[cid].pitch_semi
+    let is_muted = bank.clips[cid].muted
 
     bank.clips[cid].len_beats = left_end - old_start
     if xf > 0.001 {
@@ -385,6 +404,7 @@ pub fn AudioClipBank.split_clip(
 
     bank.clips[free_id] = AudioClip {
         active: true
+        muted: is_muted
         id: free_id.to_u32()
         track_idx
         pool_id
@@ -427,7 +447,7 @@ pub fn AudioClipBank.render_track(
     let inv_grain = 1.0 / WARP_GRAIN_LEN
 
     for ci in 0u64..MAX_AUDIO_CLIPS {
-        if !bank.clips[ci].active || bank.clips[ci].track_idx != track_idx {
+        if !bank.clips[ci].active || bank.clips[ci].muted || bank.clips[ci].track_idx != track_idx {
             continue
         }
         let c_start = bank.clips[ci].start_beat

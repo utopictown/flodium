@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FLODIUM — Blood WASM DAW (Phase 4: OPFS, Offline Bounce &amp; Undo/Redo)</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -66,8 +67,19 @@
     </header>
 
     <main class="viewport-wrap">
-      <canvas id="gpu-canvas"></canvas>
-      <div id="clip-inspector" class="clip-inspector"></div>
+      <aside id="track-headers" class="track-headers">
+        <div class="th-top">
+          <button id="btn-add-midi-track" title="Add MIDI Instrument Track">+ MIDI</button>
+          <button id="btn-add-audio-track" title="Add Audio Track">+ Audio</button>
+        </div>
+        <div id="track-header-scroll" class="th-scroll">
+          <div id="track-header-list" class="th-list"></div>
+        </div>
+      </aside>
+      <div class="timeline-stage">
+        <canvas id="gpu-canvas"></canvas>
+        <div id="clip-inspector" class="clip-inspector"></div>
+      </div>
     </main>
 
     <footer class="bottom-dock">
@@ -80,7 +92,8 @@
           <button id="tab-perf" class="dock-tab">Performance Gate HUD</button>
         </div>
         <div class="dock-meta">
-          <span id="dock-summary">Phase 4 · OPFS · Offline Bounce · TPDF Dither · Undo/Redo · WebMIDI</span>
+          <span id="dock-summary">OPFS · Offline Bounce · TPDF Dither · Undo/Redo · WebMIDI</span>
+          <button id="btn-expand-dock" title="Expand/Restore Bottom Dock">Expand</button>
           <button id="btn-collapse-dock">Hide Dock</button>
         </div>
       </div>
